@@ -106,8 +106,10 @@ lifecycle is **Connection → Cursor → Row**:
 - **`errors.cpp`** — maps ODBC `SQLSTATE` codes to the DB API exception hierarchy
   (`RaiseErrorFromHandle`, `RaiseErrorV`).
 - **`textenc.cpp`** / **`decimal.cpp`** — text encode/decode helpers and `Decimal` support.
+- **`bcpsession.cpp`** — SQL Server bulk copy (BCP): resolves the driver's `bcp_*` entry points and
+  holds the sessions and column buffers behind the low-level `Connection.bcp_*` methods.
 - **`dbspecific.h`** — constants for non-standard driver types (SQL Server variant/XML/TIME2,
-  DB2 DECFLOAT). **`wrapper.h`** — `Object`, an RAII wrapper for `PyObject*` refcounts;
+  DB2 DECFLOAT) and for BCP. **`wrapper.h`** — `Object`, an RAII wrapper for `PyObject*` refcounts;
   **`pyodbc.h`** — the umbrella header (platform shims, ODBC headers, `TRACE`).
 
 ### Text encoding is the subtle part

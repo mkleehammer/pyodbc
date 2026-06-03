@@ -6,10 +6,8 @@
 // Obviously we'd like to minimize this, but if they are needed this file isolates them.  I'd like for there to be a
 // single build of pyodbc on each platform and not have a bunch of defines for supporting different databases.
 
-
 // ---------------------------------------------------------------------------------------------------------------------
 // SQL Server
-
 
 #define SQL_SS_VARIANT -150     // SQL Server 2008 SQL_VARIANT type
 #define SQL_SS_XML -152         // SQL Server 2005 XML type
@@ -28,6 +26,31 @@
 
 #define SQL_CA_SS_SERVER_TYPE 1235  // SQL_CA_SS_BASE+35 in msodbcsql.h
 #define SQL_SS_TYPE_DATETIME  2
+
+// SQL Server bulk copy (BCP).  These match msodbcsql.h and sqlncli.h.
+
+#define SQL_COPT_SS_BCP 1219    // The connection attribute that enables BCP
+#define SQL_BCP_ON 1L
+
+#define DB_IN 1                 // The bcp_init direction: into the table
+#define SUCCEED 1
+#define FAIL 0
+#define SQL_VARLEN_DATA (-10)   // The bcp_bind length of data with a length prefix
+
+#define SQLBIT 0x32             // Host types for bcp_bind
+#define SQLINT2 0x34
+#define SQLINT4 0x38
+#define SQLINT8 0x7F
+#define SQLFLT4 0x3B
+#define SQLFLT8 0x3E
+#define SQLBINARY 0x2D
+#define SQLUNIQUEID 0x24
+#define SQLCHARACTER 0x2F
+#define SQLNCHAR 0xEF
+
+#define BCPMAXERRS 1            // Options for bcp_control
+#define BCPKEEPNULLS 5
+#define BCPHINTSW 11            // A SQLWCHAR* hint list
 
 struct SQL_SS_TIME2_STRUCT
 {
