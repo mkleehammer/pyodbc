@@ -186,6 +186,13 @@ bool BcpEnsureLoaded(Connection* cnxn)
     return state->loaded;
 }
 
+bool BcpIsEnabled(HDBC hdbc)
+{
+    SQLUINTEGER value = 0;
+    SQLRETURN rc = SQLGetConnectAttr(hdbc, SQL_COPT_SS_BCP, &value, SQL_IS_UINTEGER, 0);
+    return SQL_SUCCEEDED(rc) && value == SQL_BCP_ON;
+}
+
 bool BcpSetAutocommit(HDBC hdbc, bool on)
 {
     SQLRETURN rc;
@@ -341,6 +348,16 @@ bool BcpPutWidened(Connection* cnxn, BcpCol* c, const unsigned char* text, Py_ss
         dst[2 * i + 1] = 0;
     }
     return true;
+}
+
+bool BcpPutWideStr(Connection* cnxn, BcpCol* c, PyObject* s)
+{
+    if (PyUnicode_KIND(s) == PyUnicode_1BYTE_KIND)
+        return BcpPutWidened(cnxn, c, PyUnicode_1BYTE_DATA(s), PyUnicode_GET_LENGTH(s));
+    Object utf16(PyUnicode_AsEncodedString(s, "utf-16-le", "strict"));
+    if (!utf16.IsValid())
+        return false;
+    return BcpPutBytes(cnxn, c, PyBytes_AS_STRING(utf16.Get()), PyBytes_GET_SIZE(utf16.Get()));
 }
 
 struct LowLevelValue
@@ -656,6 +673,12 @@ SQLWCHAR* BcpWideCopy(PyObject* s)
     return copy;
 }
 
+SQLWCHAR* BcpWideFromUtf8(const char* s)
+{
+    Object text(PyUnicode_DecodeUTF8(s, (Py_ssize_t)strlen(s), "strict"));
+    return text.IsValid() ? BcpWideCopy(text) : 0;
+}
+
 static bool CheckAvailable(Connection* cnxn)
 {
     // Returns true if the connection is open and uses a driver BCP works with, raising if not.
@@ -669,6 +692,11 @@ static bool CheckAvailable(Connection* cnxn)
     {
         if (!PyErr_Occurred())
             PyErr_SetString(PyExc_NotImplementedError, "BCP needs the Microsoft ODBC Driver 13 or later for SQL Server.");
+        return false;
+    }
+    if (cnxn->bcp->fastLoad)
+    {
+        PyErr_SetString(ProgrammingError, "A fast_executemany BCP load is running on this connection.");
         return false;
     }
     return true;

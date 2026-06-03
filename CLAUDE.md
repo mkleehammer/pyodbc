@@ -108,6 +108,9 @@ lifecycle is **Connection → Cursor → Row**:
 - **`textenc.cpp`** / **`decimal.cpp`** — text encode/decode helpers and `Decimal` support.
 - **`bcpsession.cpp`** — SQL Server bulk copy (BCP): resolves the driver's `bcp_*` entry points and
   holds the sessions and column buffers behind the low-level `Connection.bcp_*` methods.
+- **`bcpexecutemany.cpp`** — the opt-in BCP path for fast executemany, which stores exactly what
+  the path in `params.cpp` would or declines. **`bcpinsert.cpp`** parses the INSERT and reads the
+  target table's columns, and **`bcpconvert.cpp`** formats the values BCP needs help with.
 - **`dbspecific.h`** — constants for non-standard driver types (SQL Server variant/XML/TIME2,
   DB2 DECFLOAT) and for BCP. **`wrapper.h`** — `Object`, an RAII wrapper for `PyObject*` refcounts;
   **`pyodbc.h`** — the umbrella header (platform shims, ODBC headers, `TRACE`).

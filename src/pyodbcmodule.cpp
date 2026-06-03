@@ -21,6 +21,7 @@
 #include "params.h"
 #include "dbspecific.h"
 #include "decimal.h"
+#include "bcpexecutemany.h"
 #include <datetime.h>
 
 #include <time.h>
@@ -312,6 +313,7 @@ static bool import_types()
     GetData_init();
     if (!Params_init())
         return false;
+    BcpExecuteMany_init();
     if (!InitializeDecimal())
         return false;
 

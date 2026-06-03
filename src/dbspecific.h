@@ -50,6 +50,7 @@
 
 #define BCPMAXERRS 1            // Options for bcp_control
 #define BCPKEEPNULLS 5
+#define BCPHINTS 10             // A char* hint list
 #define BCPHINTSW 11            // A SQLWCHAR* hint list
 
 struct SQL_SS_TIME2_STRUCT

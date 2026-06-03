@@ -42,6 +42,11 @@ struct BcpState
 
     bool sessionOpen;
     // True from BcpInit until BcpDone.
+    // The fast executemany path also sets it while it loads.
+
+    bool fastLoad;
+    // True if the open session belongs to the fast executemany path, which the low-level API
+    // leaves alone.
 
     bool ownsTransaction;
     // In autocommit mode a session runs in its own transaction, committed by each batch, so rows
@@ -88,6 +93,9 @@ struct BcpCol
 // them; false if not, or on allocation failure (with a Python exception set).
 bool BcpEnsureLoaded(Connection* cnxn);
 
+// Returns true if the connection was opened with SQL_COPT_SS_BCP enabled.
+bool BcpIsEnabled(HDBC hdbc);
+
 // Frees a connection's BCP state.  Called only once the driver no longer reads the session's
 // buffers: after bcp_done, or after the connection is disconnected.
 void BcpFreeState(BcpState* state);
@@ -101,6 +109,9 @@ bool BcpEndTransaction(HDBC hdbc, bool commit);
 // A copy of `s` as NUL-terminated UTF-16 for the driver, freed with PyMem_Free, or null with an
 // error raised.  A NUL in `s` raises ValueError, since the driver would stop reading there.
 SQLWCHAR* BcpWideCopy(PyObject* s);
+
+// The same copy of a UTF-8 string.
+SQLWCHAR* BcpWideFromUtf8(const char* s);
 
 // The low-level API: these carry out the Connection.bcp_* methods of the same names, whose
 // docstrings in connection.cpp describe them.  `cnxn` must be open.  They return false, or null,
@@ -136,6 +147,9 @@ bool BcpPutBytes(Connection* cnxn, BcpCol* c, const void* data, Py_ssize_t n);
 // Widens 8-bit text to UTF-16LE in a SQLNCHAR column, taking each byte as the code point of the
 // same value: exact for ASCII and for the data of a 1-byte (Latin-1) str.
 bool BcpPutWidened(Connection* cnxn, BcpCol* c, const unsigned char* text, Py_ssize_t n);
+
+// Writes a str as UTF-16LE into a SQLNCHAR column.
+bool BcpPutWideStr(Connection* cnxn, BcpCol* c, PyObject* s);
 
 // Writes the low `len` bytes of v to dst, least significant first.
 void WriteLittleEndian(unsigned char* dst, unsigned long long v, int len);
