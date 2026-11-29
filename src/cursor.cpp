@@ -415,19 +415,56 @@ static void closeimpl(Cursor* cur)
     FreeParameterData(cur);
     FreeParameterInfo(cur);
 
-    if (StatementIsValid(cur))
+    if (cur->cnxn)
     {
-        HSTMT hstmt = cur->hstmt;
-        cur->hstmt = SQL_NULL_HANDLE;
+        // Hold a reference so the connection, and its lock, outlive this even if another thread
+        // finishes closing the cursor, and drops cur->cnxn, while this one waits for the lock.
+        Connection* cnxn = cur->cnxn;
+        Py_INCREF(cnxn);
 
-        SQLRETURN ret;
-        Py_BEGIN_ALLOW_THREADS
-        ret = SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
-        Py_END_ALLOW_THREADS
+        // Wait for any Cursor.cancel using the handle.  The handle is checked under the lock.
+        AcquireHandleLock(cnxn);
 
-        // If there is already an exception, don't overwrite it.
-        if (!SQL_SUCCEEDED(ret) && !PyErr_Occurred())
-            RaiseErrorFromHandle(cur->cnxn, "SQLFreeHandle", cur->cnxn->hdbc, SQL_NULL_HANDLE);
+        if (StatementIsValid(cur))
+        {
+            HSTMT hstmt = cur->hstmt;
+            cur->hstmt = SQL_NULL_HANDLE;
+
+            // The diagnostics are read before the lock is released: after that, another thread
+            // could close the connection.
+            SQLRETURN ret;
+            DiagRecs diag = { 0, 0, false };
+            Py_BEGIN_ALLOW_THREADS
+            ret = SQLFreeHandle(SQL_HANDLE_STMT, hstmt);
+            if (!SQL_SUCCEEDED(ret))
+                ReadDiagRecs(cnxn, cnxn->hdbc, SQL_NULL_HANDLE, diag);
+            ReleaseHandleLock(cnxn);
+            Py_END_ALLOW_THREADS
+
+            if (!SQL_SUCCEEDED(ret))
+            {
+                // If there is already an exception, don't overwrite it.
+                if (PyErr_Occurred())
+                {
+                    FreeDiagRecs(diag);
+                }
+                else
+                {
+                    PyObject* pError = GetErrorFromDiagRecs(cnxn, "SQLFreeHandle", diag);
+                    if (pError)
+                    {
+                        RaiseErrorFromException(pError);
+                        Py_DECREF(pError);
+                    }
+                }
+            }
+        }
+        else
+        {
+            ReleaseHandleLock(cnxn);
+        }
+
+        Py_DECREF(cnxn);
     }
 
     Py_XDECREF(cur->pPreparedSQL);
@@ -2583,15 +2620,55 @@ static PyObject* Cursor_cancel(PyObject* self, PyObject* args)
     Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR);
     if (!cur)
         return 0;
-    SQLRETURN ret;
+
+    // cancel() is meant to be called while another thread uses the cursor, and that thread, or
+    // a third, may close the cursor or its connection meanwhile.  The handle is used only under
+    // the connection's handle_lock, which closing waits for, and the reference keeps the
+    // connection and its lock alive if the cursor is closed.
+    Connection* cnxn = cur->cnxn;
+    Py_INCREF(cnxn);
+
+    bool closed = false;
+    SQLRETURN ret = SQL_SUCCESS;
+    DiagRecs diag = { 0, 0, false };
+
     Py_BEGIN_ALLOW_THREADS
-    ret = SQLCancel(cur->hstmt);
+    PyThread_acquire_lock(cnxn->handle_lock, WAIT_LOCK);
+    if (cnxn->hdbc == SQL_NULL_HANDLE || cur->hstmt == SQL_NULL_HANDLE)
+    {
+        closed = true;
+    }
+    else
+    {
+        ret = SQLCancel(cur->hstmt);
+        if (!SQL_SUCCEEDED(ret))
+            ReadDiagRecs(cnxn, cnxn->hdbc, cur->hstmt, diag);
+    }
+    PyThread_release_lock(cnxn->handle_lock);
     Py_END_ALLOW_THREADS
 
-    if (!SQL_SUCCEEDED(ret))
-        return RaiseErrorFromHandle(cur->cnxn, "SQLCancel", cur->cnxn->hdbc, cur->hstmt);
+    PyObject* result = 0;
+    if (closed)
+    {
+        PyErr_SetString(ProgrammingError, "Attempt to use a closed cursor.");
+    }
+    else if (!SQL_SUCCEEDED(ret))
+    {
+        PyObject* pError = GetErrorFromDiagRecs(cnxn, "SQLCancel", diag);
+        if (pError)
+        {
+            RaiseErrorFromException(pError);
+            Py_DECREF(pError);
+        }
+    }
+    else
+    {
+        result = Py_None;
+        Py_INCREF(result);
+    }
 
-    Py_RETURN_NONE;
+    Py_DECREF(cnxn);
+    return result;
 }
 
 

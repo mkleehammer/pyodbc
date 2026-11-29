@@ -7,6 +7,7 @@ import gc
 import os
 import random
 import re
+import threading
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
@@ -1699,6 +1700,41 @@ def test_cancel(cursor: pyodbc.Cursor):
     # making sure SQLCancel is called correctly.
     cursor.execute("select 1")
     cursor.cancel()
+
+
+@pytest.mark.parametrize('close_connection', [False, True])
+def test_cancel_while_closing(close_connection):
+    # https://github.com/mkleehammer/pyodbc/issues/1522
+    # cancel() is called from another thread than the one using the cursor.  Closing the
+    # cursor or its connection meanwhile must not free the statement handle cancel() is using.
+    # cancel() should raise ProgrammingError once the cursor is closed, and nothing else.
+    errors = []
+    for _ in range(100):
+        cnxn = connect(autocommit=True)
+        cur = cnxn.cursor()
+        started = threading.Event()
+
+        def cancel():
+            started.set()
+            try:
+                while True:
+                    cur.cancel()
+            except pyodbc.ProgrammingError:
+                pass
+            except Exception as ex:  # pylint: disable=broad-exception-caught
+                errors.append(ex)
+
+        t = threading.Thread(target=cancel)
+        t.start()
+        started.wait()
+        if close_connection:
+            cnxn.close()
+        else:
+            cur.close()
+            cnxn.close()
+        t.join()
+
+    assert not errors
 
 
 def test_emoticons_as_parameter(cursor: pyodbc.Cursor):

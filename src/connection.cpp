@@ -360,6 +360,7 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
     cnxn->map_sqltype_to_converter = 0;
     cnxn->readvar_initsize = 4096;
     cnxn->compat_diagrec_byte_length = false;
+    cnxn->handle_lock = PyThread_allocate_lock();
 
     cnxn->attrs_before = attrs_before_o.Detach();
     cnxn->decimal_mode = DECIMAL_MODE_BINARY;
@@ -388,7 +389,8 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
     cnxn->unicode_enc.name   = StrDup(ENCSTR_UTF16NE);
     cnxn->unicode_enc.ctype  = SQL_C_WCHAR;
 
-    if (!cnxn->sqlchar_enc.name || !cnxn->sqlwchar_enc.name || !cnxn->metadata_enc.name || !cnxn->unicode_enc.name)
+    if (!cnxn->sqlchar_enc.name || !cnxn->sqlwchar_enc.name || !cnxn->metadata_enc.name || !cnxn->unicode_enc.name ||
+        !cnxn->handle_lock)
     {
         PyErr_NoMemory();
         Py_DECREF(cnxn);
@@ -532,17 +534,31 @@ static int Connection_clear(PyObject* self)
 
     if (cnxn->hdbc != SQL_NULL_HANDLE)
     {
-        TRACE("cnxn.clear cnxn=%p hdbc=%d\n", cnxn, cnxn->hdbc);
+        // SQLDisconnect frees the statement handles of all of the connection's cursors, so this
+        // waits for a Cursor.cancel using one of them.
+        AcquireHandleLock(cnxn);
 
+        // Another thread may have closed the connection while this one waited for the lock.
         HDBC hdbc = cnxn->hdbc;
         cnxn->hdbc = SQL_NULL_HANDLE;
-        Py_BEGIN_ALLOW_THREADS
-        if (cnxn->nAutoCommit == SQL_AUTOCOMMIT_OFF)
-            SQLEndTran(SQL_HANDLE_DBC, hdbc, SQL_ROLLBACK);
 
-        SQLDisconnect(hdbc);
-        SQLFreeHandle(SQL_HANDLE_DBC, hdbc);
-        Py_END_ALLOW_THREADS
+        if (hdbc != SQL_NULL_HANDLE)
+        {
+            TRACE("cnxn.clear cnxn=%p hdbc=%d\n", cnxn, hdbc);
+
+            Py_BEGIN_ALLOW_THREADS
+            if (cnxn->nAutoCommit == SQL_AUTOCOMMIT_OFF)
+                SQLEndTran(SQL_HANDLE_DBC, hdbc, SQL_ROLLBACK);
+
+            SQLDisconnect(hdbc);
+            SQLFreeHandle(SQL_HANDLE_DBC, hdbc);
+            ReleaseHandleLock(cnxn);
+            Py_END_ALLOW_THREADS
+        }
+        else
+        {
+            ReleaseHandleLock(cnxn);
+        }
     }
 
     Py_XDECREF(cnxn->searchescape);
@@ -569,6 +585,11 @@ static int Connection_clear(PyObject* self)
 static void Connection_dealloc(PyObject* self)
 {
     Connection_clear(self);
+
+    Connection* cnxn = (Connection*)self;
+    if (cnxn->handle_lock)
+        PyThread_free_lock(cnxn->handle_lock);
+
     PyObject_Del(self);
 }
 
