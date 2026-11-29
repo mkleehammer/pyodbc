@@ -2312,6 +2312,10 @@ static PyObject* Cursor_nextset(PyObject* self, PyObject* args)
             return 0;
         }
 
+        // GetErrorFromHandle could not create the error, e.g. it ran out of memory.
+        if (PyErr_Occurred())
+            return 0;
+
         //
         // Not clear how we'd get here, but if we're in an error state
         // without an error, behave as if we had no nextset
