@@ -185,7 +185,7 @@ struct Cursor
     PyObject* messages;
 };
 
-int GetDiagRecs(Cursor* cur);
+void GetDiagRecs(Cursor* cur);
 
 void Cursor_init();
 

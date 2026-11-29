@@ -637,11 +637,14 @@ static bool PrepareResults(Cursor* cur, int cCols)
 }
 
 
-int GetDiagRecs(Cursor* cur)
+void GetDiagRecs(Cursor* cur)
 {
-    // Retrieves all diagnostic records from the cursor and assigns them to the "messages" attribute.
-
-    PyObject* msg_list;  // the "messages" as a Python list of diagnostic records
+    // Retrieves all diagnostic records from the cursor and assigns them to the "messages"
+    // attribute.
+    //
+    // This is called after a statement succeeds with SQL_SUCCESS_WITH_INFO, and the callers carry
+    // on with the statement's results, so it never leaves a Python exception set.  If memory runs
+    // out, "messages" holds the records read so far.
 
     SQLSMALLINT iRecNumber = 1;  // the index of the diagnostic records (1-based)
     // The data is UTF-16, but the buffers have room for a 4-byte SQLWCHAR so that a driver
@@ -649,20 +652,22 @@ int GetDiagRecs(Cursor* cur)
     uint16_t    cSQLState[12];  // five-character SQLSTATE code (plus terminating NULL)
     SQLINTEGER  iNativeError;
     SQLSMALLINT iMessageLen = 1023;
-    uint16_t    *cMessageText = (uint16_t*) PyMem_Malloc((iMessageLen + 1) * sizeof(uint32_t));
     SQLSMALLINT iTextLength;
 
     SQLRETURN ret;
     char sqlstate_ascii[6] = "";  // ASCII version of the SQLState
 
-    if (!cMessageText) {
-      PyErr_NoMemory();
-      return 0;
-    }
+    uint16_t* cMessageText = (uint16_t*) PyMem_Malloc((iMessageLen + 1) * sizeof(uint32_t));
+    if (!cMessageText)
+        return;
 
-    msg_list = PyList_New(0);
+    PyObject* msg_list = PyList_New(0);  // the "messages" as a Python list of diagnostic records
     if (!msg_list)
-        return 0;
+    {
+        PyErr_Clear();
+        PyMem_Free(cMessageText);
+        return;
+    }
 
     // See https://github.com/mkleehammer/pyodbc/issues/489
     bool text_length_in_bytes = cur->cnxn->compat_diagrec_byte_length;
@@ -690,12 +695,10 @@ int GetDiagRecs(Cursor* cur)
         // If needed, allocate a bigger error message buffer and retry.  The length is a
         // SQLSMALLINT, so the longest message that can be read is SHRT_MAX - 1 characters.
         if (iTextLength > iMessageLen - 1 && iMessageLen < SHRT_MAX) {
-            iMessageLen = iTextLength < SHRT_MAX ? (SQLSMALLINT)(iTextLength + 1) : (SQLSMALLINT)SHRT_MAX;
-            if (!PyMem_Realloc((BYTE**) &cMessageText, (iMessageLen + 1) * sizeof(uint32_t))) {
-                PyMem_Free(cMessageText);
-                PyErr_NoMemory();
-                return 0;
-            }
+            SQLSMALLINT iNewLen = iTextLength < SHRT_MAX ? (SQLSMALLINT)(iTextLength + 1) : (SQLSMALLINT)SHRT_MAX;
+            if (!PyMem_Realloc((BYTE**) &cMessageText, (iNewLen + 1) * sizeof(uint32_t)))
+                break;
+            iMessageLen = iNewLen;
             Py_BEGIN_ALLOW_THREADS
             ret = SQLGetDiagRecW(
                 SQL_HANDLE_STMT, cur->hstmt, iRecNumber, (SQLWCHAR*)cSQLState, &iNativeError,
@@ -716,45 +719,45 @@ int GetDiagRecs(Cursor* cur)
 
         cSQLState[5] = 0;  // Not always NULL terminated (MS Access)
         CopySqlState(cSQLState, sqlstate_ascii);
-        PyObject* msg_class = PyUnicode_FromFormat("[%s] (%ld)", sqlstate_ascii, (long)iNativeError);
+        Object msg_class(PyUnicode_FromFormat("[%s] (%ld)", sqlstate_ascii, (long)iNativeError));
+        if (!msg_class)
+        {
+            PyErr_Clear();
+            break;
+        }
 
         // Default to UTF-16, which may not work if the driver/manager is using some other encoding
         const char *unicode_enc = cur->cnxn ? cur->cnxn->metadata_enc.name : ENCSTR_UTF16NE;
-        PyObject* msg_value = PyUnicode_Decode(
+        Object msg_value(PyUnicode_Decode(
             (char*)cMessageText, iTextLength * sizeof(uint16_t), unicode_enc, "strict"
-        );
+        ));
         if (!msg_value)
         {
             // If the char cannot be decoded, return something rather than nothing.
             PyErr_Clear();
-            msg_value = PyBytes_FromStringAndSize((char*)cMessageText, iTextLength * sizeof(uint16_t));
+            msg_value.Attach(PyBytes_FromStringAndSize((char*)cMessageText, iTextLength * sizeof(uint16_t)));
+            if (!msg_value)
+            {
+                PyErr_Clear();
+                break;
+            }
         }
 
-        PyObject* msg_tuple = PyTuple_New(2);  // the message as a Python tuple of class and value
-
-        if (msg_class && msg_value && msg_tuple)
+        // the message as a Python tuple of class and value
+        Object msg_tuple(PyTuple_Pack(2, msg_class.Get(), msg_value.Get()));
+        if (!msg_tuple || PyList_Append(msg_list, msg_tuple) != 0)
         {
-            PyTuple_SetItem(msg_tuple, 0, msg_class);  // msg_tuple now owns the msg_class reference
-            PyTuple_SetItem(msg_tuple, 1, msg_value);  // msg_tuple now owns the msg_value reference
-
-            PyList_Append(msg_list, msg_tuple);
-            Py_XDECREF(msg_tuple);  // whether PyList_Append succeeds or not
-        }
-        else
-        {
-            Py_XDECREF(msg_class);
-            Py_XDECREF(msg_value);
-            Py_XDECREF(msg_tuple);
+            PyErr_Clear();
+            break;
         }
 
         iRecNumber++;
     }
+
     PyMem_Free(cMessageText);
 
     Py_XDECREF(cur->messages);
     cur->messages = msg_list;  // cur->messages now owns the msg_list reference
-
-    return 0;
 }
 
 
