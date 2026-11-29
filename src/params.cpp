@@ -952,6 +952,20 @@ static bool GetBooleanInfo(Cursor* cur, Py_ssize_t index, PyObject* param, Param
     return true;
 }
 
+static void TrimTimestampFraction(TIMESTAMP_STRUCT& ts, int digits)
+{
+    // Truncates the fraction (nanoseconds) to `digits` decimal places.
+    if (digits <= 0)
+    {
+        ts.fraction = 0;
+        return;
+    }
+    SQLUINTEGER keep = 1;
+    for (int i = min(9, digits); i < 9; i++)
+        keep *= 10;
+    ts.fraction = ts.fraction / keep * keep;
+}
+
 static bool GetDateTimeInfo(Cursor* cur, Py_ssize_t index, PyObject* param, ParamInfo& info)
 {
     info.Data.timestamp.year   = (SQLSMALLINT) PyDateTime_GET_YEAR(param);
@@ -1783,10 +1797,16 @@ bool BindParameter(Cursor* cur, Py_ssize_t index, ParamInfo& info)
 
     if (UpdateParamInfo(cur, index, &info))
     {
-    // Reload in case it has changed.
-    colsize = info.ColumnSize;
-    sqltype = info.ParameterType;
-    scale = info.DecimalDigits;
+        // Reload in case it has changed.
+        colsize = info.ColumnSize;
+        sqltype = info.ParameterType;
+        scale = info.DecimalDigits;
+
+        // GetDateTimeInfo trimmed the fraction to the connection's precision.  A smaller
+        // scale from setinputsizes needs it trimmed again, since SQL Server rejects a fraction
+        // with more digits than the bound scale.
+        if (info.ValueType == SQL_C_TIMESTAMP)
+            TrimTimestampFraction(info.Data.timestamp, scale);
     }
 
   TRACE("BIND: param=%ld ValueType=%d (%s) ParameterType=%d (%s) ColumnSize=%ld DecimalDigits=%d BufferLength=%ld *pcb=%ld\n",

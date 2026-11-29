@@ -717,6 +717,23 @@ def test_datetime2(cursor: pyodbc.Cursor):
     assert value == result
 
 
+@pytest.mark.parametrize("fast", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(IS_FREETDS and DRIVER_VERSION < (1, 5, 15),
+                                                reason="FreeTDS ignores bind offset")),
+])
+def test_datetime_inputsizes_scale(cursor: pyodbc.Cursor, fast):
+    "A timestamp scale from setinputsizes truncates the fraction to that many digits"
+    cursor.execute("create table t1(id int, dt datetime2)")
+    cursor.fast_executemany = fast
+    cursor.setinputsizes([None, (pyodbc.SQL_TYPE_TIMESTAMP, 23, 3)])
+    cursor.executemany("insert into t1 values (?, ?)",
+                       [(1, datetime(2007, 1, 15, 3, 4, 5, 123456))])
+
+    result = cursor.execute("select dt from t1").fetchval()
+    assert result == datetime(2007, 1, 15, 3, 4, 5, 123000)
+
+
 def test_sp_results(cursor: pyodbc.Cursor):
     cursor.execute(
         """
