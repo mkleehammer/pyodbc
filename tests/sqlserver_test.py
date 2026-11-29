@@ -2066,6 +2066,23 @@ def test_sql_variant(cursor: pyodbc.Cursor):
         assert results[index] == expected_value
 
 
+@pytest.mark.skipif(SQLSERVER_YEAR < 2000, reason='sql_variant not supported until 2000')
+def test_sql_variant_null(cursor: pyodbc.Cursor):
+    "A NULL sql_variant reads as None, in any row"
+    cursor.execute("create table t1 (id int, a sql_variant)")
+    cursor.execute("""
+        insert into t1 values
+            (1, null),
+            (2, cast(cast('2024-06-03 23:46:03' as datetime) as sql_variant)),
+            (3, null),
+            (4, cast('a string' as sql_variant)),
+            (5, null)
+        """)
+    rows = cursor.execute("select a from t1 order by id").fetchall()
+    assert [row[0] for row in rows] == [None, datetime(2024, 6, 3, 23, 46, 3), None,
+                                        'a string', None]
+
+
 def test_rows_as_dicts(cursor: pyodbc.Cursor):
     """Test enhancement for ticket #171"""
 

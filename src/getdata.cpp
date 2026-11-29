@@ -924,6 +924,11 @@ PyObject *GetData_SqlVariant(Cursor *cur, Py_ssize_t iCol) {
     if (!SQL_SUCCEEDED(retcode))
         return RaiseErrorFromHandle(cur->cnxn, "SQLGetData", cur->cnxn->hdbc, cur->hstmt);
 
+    // A NULL has no underlying type to read it as, and the driver has already returned all of
+    // its data, so reading the column again would fail with SQL_NO_DATA.
+    if (indicator == SQL_NULL_DATA)
+        Py_RETURN_NONE;
+
     // Get the SQL_CA_SS_VARIANT_TYPE field for the column which will contain the underlying data type
     variantType = 0;
     retcode = SQLColAttribute(cur->hstmt, iCol + 1, SQL_CA_SS_VARIANT_TYPE, NULL, 0, NULL, &variantType);
