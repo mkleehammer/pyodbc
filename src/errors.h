@@ -43,6 +43,34 @@ PyObject* RaiseErrorV(const char* sqlstate, PyObject* exc_class, const char* for
 PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc, HSTMT hstmt);
 
 
+// The diagnostic records of a handle, read in two steps so the ODBC calls can be made where
+// Python code must not run, such as while holding a Connection's handle_lock:
+//
+// 1. ReadDiagRecs reads the records.  It makes no Python calls, so it can be called with or
+//    without the GIL.
+// 2. GetErrorFromDiagRecs creates the exception from them (like GetErrorFromHandle) and frees
+//    them.  It needs the GIL.  FreeDiagRecs frees them without creating an exception.
+
+struct DiagRec
+{
+    char        sqlstate[6];
+    SQLINTEGER  native;
+    SQLSMALLINT cch;   // the number of characters in msg
+    uint16_t*   msg;   // the message as read, not null terminated
+};
+
+struct DiagRecs
+{
+    DiagRec* recs;
+    int      count;
+    bool     nomem;    // true if reading stopped because memory ran out
+};
+
+void ReadDiagRecs(Connection* conn, HDBC hdbc, HSTMT hstmt, DiagRecs& diag);
+PyObject* GetErrorFromDiagRecs(Connection* conn, const char* szFunction, DiagRecs& diag);
+void FreeDiagRecs(DiagRecs& diag);
+
+
 // Returns true if `ex` is a database exception with SQLSTATE `szSqlState`.  Returns false otherwise.
 // 
 // It is safe to call with ex set to zero.  The SQLSTATE comparison is case-insensitive.

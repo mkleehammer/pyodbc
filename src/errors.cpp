@@ -184,38 +184,16 @@ PyObject* RaiseErrorFromHandle(Connection *conn, const char* szFunction, HDBC hd
 }
 
 
-PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc, HSTMT hstmt)
+void ReadDiagRecs(Connection* conn, HDBC hdbc, HSTMT hstmt, DiagRecs& diag)
 {
-    TRACE("In RaiseError(%s)!\n", szFunction);
+    // This makes no Python calls and allocates with PyMem_Raw*, so it can run without the GIL.
 
-    // Creates and returns an exception from ODBC error information.
-    //
-    // ODBC can generate a chain of errors which we concatenate into one error message.  We use the SQLSTATE from the
-    // first message, which seems to be the most detailed, to determine the class of exception.
-    //
-    // If the function fails, for example, if it runs out of memory, zero is returned.
-    //
-    // szFunction
-    //   The name of the function that failed.  Python generates a useful stack trace, but we often don't know where in
-    //   the C++ code we failed.
+    diag.recs  = 0;
+    diag.count = 0;
+    diag.nomem = false;
 
     SQLSMALLINT nHandleType;
     SQLHANDLE   h;
-
-    char sqlstate[6] = "";
-    SQLINTEGER nNativeError;
-    SQLSMALLINT cchMsg;
-
-    // The data is UTF-16, but the buffers have room for a 4-byte SQLWCHAR so that a driver
-    // manager using one cannot write past them.
-    uint16_t sqlstateT[12];
-    SQLSMALLINT msgLen = 1023;
-    uint16_t *szMsg = (uint16_t*) PyMem_Malloc((msgLen + 1) * sizeof(uint32_t));
-
-    if (!szMsg) {
-        PyErr_NoMemory();
-        return 0;
-    }
 
     if (hstmt != SQL_NULL_HANDLE)
     {
@@ -233,28 +211,29 @@ PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc
         h = henv;
     }
 
-    // unixODBC + PostgreSQL driver 07.01.0003 (Fedora 8 binaries from RPMs) crash if you call SQLGetDiagRec more
-    // than once.  I hate to do this, but I'm going to only call it once for non-Windows platforms for now...
-
-    SQLSMALLINT iRecord = 1;
-
-    Object msg;
-
     // See https://github.com/mkleehammer/pyodbc/issues/489.  conn is null when there is no
     // connection object yet, e.g. a failed SQLDriverConnect.
     bool text_length_in_bytes = conn && conn->compat_diagrec_byte_length;
 
-    for (;;)
+    // The data is UTF-16, but the buffers have room for a 4-byte SQLWCHAR so that a driver
+    // manager using one cannot write past them.
+    uint16_t sqlstateT[12];
+    SQLSMALLINT msgLen = 1023;
+    uint16_t* szMsg = (uint16_t*)PyMem_RawMalloc((msgLen + 1) * sizeof(uint32_t));
+    if (!szMsg)
+    {
+        diag.nomem = true;
+        return;
+    }
+
+    for (SQLSMALLINT iRecord = 1; ; iRecord++)
     {
         szMsg[0]     = 0;
         sqlstateT[0] = 0;
-        nNativeError = 0;
-        cchMsg       = 0;
+        SQLINTEGER  nNativeError = 0;
+        SQLSMALLINT cchMsg       = 0;
 
-        SQLRETURN ret;
-        Py_BEGIN_ALLOW_THREADS
-        ret = SQLGetDiagRecW(nHandleType, h, iRecord, (SQLWCHAR*)sqlstateT, &nNativeError, (SQLWCHAR*)szMsg, msgLen, &cchMsg);
-        Py_END_ALLOW_THREADS
+        SQLRETURN ret = SQLGetDiagRecW(nHandleType, h, iRecord, (SQLWCHAR*)sqlstateT, &nNativeError, (SQLWCHAR*)szMsg, msgLen, &cchMsg);
         if (!SQL_SUCCEEDED(ret))
             break;
 
@@ -264,16 +243,19 @@ PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc
 
         // If needed, allocate a bigger error message buffer and retry.  The length is a
         // SQLSMALLINT, so the longest message that can be read is SHRT_MAX - 1 characters.
-        if (cchMsg > msgLen - 1 && msgLen < SHRT_MAX) {
-            msgLen = cchMsg < SHRT_MAX ? (SQLSMALLINT)(cchMsg + 1) : (SQLSMALLINT)SHRT_MAX;
-            if (!PyMem_Realloc((BYTE**) &szMsg, (msgLen + 1) * sizeof(uint32_t))) {
-                PyErr_NoMemory();
-                PyMem_Free(szMsg);
-                return 0;
+        if (cchMsg > msgLen - 1 && msgLen < SHRT_MAX)
+        {
+            SQLSMALLINT newLen = cchMsg < SHRT_MAX ? (SQLSMALLINT)(cchMsg + 1) : (SQLSMALLINT)SHRT_MAX;
+            uint16_t* p = (uint16_t*)PyMem_RawRealloc(szMsg, (newLen + 1) * sizeof(uint32_t));
+            if (!p)
+            {
+                diag.nomem = true;
+                break;
             }
-            Py_BEGIN_ALLOW_THREADS
+            szMsg  = p;
+            msgLen = newLen;
+
             ret = SQLGetDiagRecW(nHandleType, h, iRecord, (SQLWCHAR*)sqlstateT, &nNativeError, (SQLWCHAR*)szMsg, msgLen, &cchMsg);
-            Py_END_ALLOW_THREADS
             if (!SQL_SUCCEEDED(ret))
                 break;
             if (text_length_in_bytes)
@@ -289,52 +271,124 @@ PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc
         // Not always NULL terminated (MS Access)
         sqlstateT[5] = 0;
 
-        // For now, default to UTF-16 if this is not in the context of a connection.
-        // Note that this will not work if the DM is using a different wide encoding (e.g. UTF-32).
-        const char *unicode_enc = conn ? conn->metadata_enc.name : ENCSTR_UTF16NE;
-        Object msgStr(PyUnicode_Decode((char*)szMsg, cchMsg * sizeof(uint16_t), unicode_enc, "strict"));
-        if (!msgStr)
-            PyErr_Clear();  // the record is skipped
-
-        if (cchMsg != 0 && msgStr.Get())
+        DiagRec* recs = (DiagRec*)PyMem_RawRealloc(diag.recs, (size_t)(diag.count + 1) * sizeof(DiagRec));
+        if (!recs)
         {
-            if (iRecord == 1)
-            {
-                // This is the first error message, so save the SQLSTATE for determining the
-                // exception class and append the calling function name.
-                CopySqlState(sqlstateT, sqlstate);
-                msg = PyUnicode_FromFormat("[%s] %V (%ld) (%s)", sqlstate, msgStr.Get(), "(null)", (long)nNativeError, szFunction);
-                if (!msg) {
-                    PyErr_NoMemory();
-                    PyMem_Free(szMsg);
-                    return 0;
-                }
-            }
-            else
-            {
-                // This is not the first error message, so append to the existing one.
-                Object more(PyUnicode_FromFormat("; [%s] %V (%ld)", sqlstate, msgStr.Get(), "(null)", (long)nNativeError));
-                if (!more)
-                    break;  // Something went wrong, but we'll return the msg we have so far
-
-                Object both(PyUnicode_Concat(msg, more));
-                if (!both)
-                    break;
-
-                msg = both.Detach();
-            }
+            diag.nomem = true;
+            break;
         }
+        diag.recs = recs;
 
-        iRecord++;
+        DiagRec& rec = recs[diag.count];
+        rec.msg = (uint16_t*)PyMem_RawMalloc((size_t)(cchMsg + 1) * sizeof(uint16_t));
+        if (!rec.msg)
+        {
+            diag.nomem = true;
+            break;
+        }
+        memcpy(rec.msg, szMsg, (size_t)cchMsg * sizeof(uint16_t));
+        rec.cch    = cchMsg;
+        rec.native = nNativeError;
+        CopySqlState(sqlstateT, rec.sqlstate);
+        diag.count++;
 
 #ifndef _MSC_VER
-        // See non-Windows comment above
+        // unixODBC + PostgreSQL driver 07.01.0003 (Fedora 8 binaries from RPMs) crash if you
+        // call SQLGetDiagRec more than once, so only the first record is read on non-Windows
+        // platforms.
         break;
 #endif
     }
 
-    // Raw message buffer not needed anymore
-    PyMem_Free(szMsg);
+    PyMem_RawFree(szMsg);
+}
+
+
+void FreeDiagRecs(DiagRecs& diag)
+{
+    for (int i = 0; i < diag.count; i++)
+        PyMem_RawFree(diag.recs[i].msg);
+    PyMem_RawFree(diag.recs);
+    diag.recs  = 0;
+    diag.count = 0;
+}
+
+
+PyObject* GetErrorFromDiagRecs(Connection* conn, const char* szFunction, DiagRecs& diag)
+{
+    // ODBC can generate a chain of errors which we concatenate into one error message.  We use
+    // the SQLSTATE from the first message, which seems to be the most detailed, to determine the
+    // class of exception.
+
+    if (diag.count == 0 && diag.nomem)
+    {
+        FreeDiagRecs(diag);
+        PyErr_NoMemory();
+        return 0;
+    }
+
+    // For now, default to UTF-16 if this is not in the context of a connection.
+    // Note that this will not work if the DM is using a different wide encoding (e.g. UTF-32).
+    const char* unicode_enc = conn ? conn->metadata_enc.name : ENCSTR_UTF16NE;
+
+    char sqlstate[6] = "";
+    Object msg;
+
+    for (int i = 0; i < diag.count; i++)
+    {
+        DiagRec& rec = diag.recs[i];
+        if (rec.cch == 0)
+            continue;
+
+        Object msgStr(PyUnicode_Decode((char*)rec.msg, rec.cch * sizeof(uint16_t), unicode_enc, "strict"));
+        if (!msgStr)
+        {
+            // A record that can't be decoded is skipped, but running out of memory is
+            // reported rather than replaced by the "no error" message.
+            if (PyErr_ExceptionMatches(PyExc_MemoryError))
+            {
+                FreeDiagRecs(diag);
+                return 0;
+            }
+            PyErr_Clear();
+            continue;
+        }
+
+        if (!msg)
+        {
+            // This is the first error message, so save the SQLSTATE for determining the
+            // exception class and append the calling function name.
+            memcpy(sqlstate, rec.sqlstate, sizeof(sqlstate));
+            msg = PyUnicode_FromFormat("[%s] %V (%ld) (%s)", rec.sqlstate, msgStr.Get(), "(null)", (long)rec.native, szFunction);
+            if (!msg)
+            {
+                FreeDiagRecs(diag);
+                return 0;
+            }
+        }
+        else
+        {
+            // This is not the first error message, so append to the existing one.  If that
+            // fails, the message so far is used.
+            Object more(PyUnicode_FromFormat("; [%s] %V (%ld)", rec.sqlstate, msgStr.Get(), "(null)", (long)rec.native));
+            if (!more)
+            {
+                PyErr_Clear();
+                break;
+            }
+
+            Object both(PyUnicode_Concat(msg, more));
+            if (!both)
+            {
+                PyErr_Clear();
+                break;
+            }
+
+            msg = both.Detach();
+        }
+    }
+
+    FreeDiagRecs(diag);
 
     if (!msg || PyUnicode_GET_LENGTH(msg.Get()) == 0)
     {
@@ -343,13 +397,31 @@ PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc
         sqlstate[0] = '\0';
         msg = PyUnicode_FromString(DEFAULT_ERROR);
         if (!msg)
-        {
-            PyErr_NoMemory();
             return 0;
-        }
     }
 
     return GetError(sqlstate, 0, msg.Detach());
+}
+
+
+PyObject* GetErrorFromHandle(Connection *conn, const char* szFunction, HDBC hdbc, HSTMT hstmt)
+{
+    TRACE("In RaiseError(%s)!\n", szFunction);
+
+    // Creates and returns an exception from ODBC error information.
+    //
+    // If the function fails, for example, if it runs out of memory, zero is returned.
+    //
+    // szFunction
+    //   The name of the function that failed.  Python generates a useful stack trace, but we often don't know where in
+    //   the C++ code we failed.
+
+    DiagRecs diag;
+    Py_BEGIN_ALLOW_THREADS
+    ReadDiagRecs(conn, hdbc, hstmt, diag);
+    Py_END_ALLOW_THREADS
+
+    return GetErrorFromDiagRecs(conn, szFunction, diag);
 }
 
 
