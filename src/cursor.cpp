@@ -1968,7 +1968,7 @@ static PyObject* Cursor_statistics(PyObject* self, PyObject* args, PyObject* kwa
 
 
 static char rowIdColumns_doc[] =
-    "C.rowIdColumns(table, catalog=None, schema=None, nullable=True) -->\n\n"
+    "C.rowIdColumns(table, catalog=None, schema=None, nullable=True) --> self\n\n"
     "Executes SQLSpecialColumns with SQL_BEST_ROWID which creates a result set of columns that\n"
     "uniquely identify a row\n\n"
     "Each row fetched has the following columns:\n"
@@ -1982,7 +1982,7 @@ static char rowIdColumns_doc[] =
     " 7) pseudo_column";
 
 static char rowVerColumns_doc[] =
-    "C.rowIdColumns(table, catalog=None, schema=None, nullable=True) --> self\n\n"
+    "C.rowVerColumns(table, catalog=None, schema=None, nullable=True) --> self\n\n"
     "Executes SQLSpecialColumns with SQL_ROWVER which creates a result set of columns that\n"
     "are automatically updated when any value in the row is updated.\n\n"
     "Each row fetched has the following columns:\n"
@@ -2018,9 +2018,14 @@ static PyObject* _specialColumns(PyObject* self, PyObject* args, PyObject* kwarg
 
     SQLUSMALLINT nNullable = (SQLUSMALLINT)(PyObject_IsTrue(pNullable) ? SQL_NULLABLE : SQL_NO_NULLS);
 
+    // For SQL_BEST_ROWID the scope is the minimum the caller needs, so ask for the narrowest: the
+    // driver returns the best row identifier it has, and each row's scope column says how long it
+    // stays valid.  SQL Server returns no rows for SQL_BEST_ROWID with any wider scope.
+    SQLUSMALLINT nScope = (nIdType == SQL_BEST_ROWID) ? SQL_SCOPE_CURROW : SQL_SCOPE_TRANSACTION;
+
     Py_BEGIN_ALLOW_THREADS
     ret = SQLSpecialColumns(cur->hstmt, nIdType, (SQLCHAR*)szCatalog, SQL_NTS, (SQLCHAR*)szSchema, SQL_NTS, (SQLCHAR*)szTable, SQL_NTS,
-                            SQL_SCOPE_TRANSACTION, nNullable);
+                            nScope, nNullable);
     Py_END_ALLOW_THREADS
 
     if (!SQL_SUCCEEDED(ret))

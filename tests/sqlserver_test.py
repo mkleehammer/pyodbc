@@ -1682,6 +1682,18 @@ def test_statistics_unicode():
         cnxn.close()
 
 
+def test_rowidcolumns(cursor: pyodbc.Cursor):
+    # https://github.com/mkleehammer/pyodbc/issues/1421
+    # SQL Server returns no row identifiers unless the requested scope is SQL_SCOPE_CURROW.
+    cursor.execute("create table t1(id int primary key, ver rowversion, s varchar(10))")
+
+    rows = cursor.rowIdColumns('t1').fetchall()
+    assert [row.column_name for row in rows] == ['id']
+
+    rows = cursor.rowVerColumns('t1').fetchall()
+    assert [row.column_name for row in rows] == ['ver']
+
+
 def test_cancel(cursor: pyodbc.Cursor):
     # I'm not sure how to reliably cause a hang to cancel, so for now we'll settle with
     # making sure SQLCancel is called correctly.
