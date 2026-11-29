@@ -86,6 +86,10 @@ struct ParamInfo
     SQLSMALLINT guessPrecision;
     SQLSMALLINT guessedScale;
 
+    // The SQL_CA_SS_SERVER_TYPE value to set in the parameter's IPD record after binding, or 0
+    // for none.  Set from the SQL_SS_DATETIME pseudo-type.
+    SQLINTEGER ssServerType;
+
     // For TVPs, the nested descriptors and current row.
     struct ParamInfo *nested;
     SQLLEN curTvpRow;

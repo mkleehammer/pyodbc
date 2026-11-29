@@ -734,6 +734,41 @@ def test_datetime_inputsizes_scale(cursor: pyodbc.Cursor, fast):
     assert result == datetime(2007, 1, 15, 3, 4, 5, 123000)
 
 
+@pytest.mark.skipif(not IS_MSODBCSQL, reason="SQL_CA_SS_SERVER_TYPE is a Microsoft field")
+@pytest.mark.parametrize("fast", [False, True])
+def test_ss_datetime(cursor: pyodbc.Cursor, fast):
+    "SQL_SS_DATETIME sends a timestamp as SQL Server's datetime instead of datetime2"
+    cursor.execute("create table t1(id int, v sql_variant)")
+    cursor.fast_executemany = fast
+    cursor.setinputsizes([None, (pyodbc.SQL_SS_DATETIME,)])
+    cursor.executemany("insert into t1 values (?, ?)",
+                       [(1, datetime(2007, 1, 15, 3, 4, 5, 123456)), (2, None)])
+
+    rows = cursor.execute("""
+        select id,
+               cast(sql_variant_property(v, 'BaseType') as varchar(20)),
+               cast(v as datetime)
+        from t1 order by id
+        """).fetchall()
+    assert [tuple(row) for row in rows] == [
+        (1, 'datetime', datetime(2007, 1, 15, 3, 4, 5, 123000)),
+        (2, None, None),
+    ]
+
+
+@pytest.mark.skipif(not IS_MSODBCSQL, reason="SQL_CA_SS_SERVER_TYPE is a Microsoft field")
+def test_ss_datetime_not_kept(cursor: pyodbc.Cursor):
+    "A statement bound with SQL_SS_DATETIME sends datetime2 once the input size is cleared"
+    sql = """
+        select cast(sql_variant_property(convert(sql_variant, ?), 'BaseType') as varchar(20))
+        """
+    value = datetime(2007, 1, 15, 3, 4, 5)
+    cursor.setinputsizes([(pyodbc.SQL_SS_DATETIME,)])
+    assert cursor.execute(sql, value).fetchval() == 'datetime'
+    cursor.setinputsizes(None)
+    assert cursor.execute(sql, value).fetchval() == 'datetime2'
+
+
 def test_sp_results(cursor: pyodbc.Cursor):
     cursor.execute(
         """

@@ -1485,6 +1485,40 @@ static bool UpdateParamInfo(Cursor* pCursor, Py_ssize_t nIndex, ParamInfo *pInfo
   return rc;
 }
 
+static void ApplyPseudoType(ParamInfo& info)
+{
+    // Replaces a pyodbc pseudo-type set by setinputsizes with the type the driver is given.
+    // The size and scale are fixed: the driver rejects the server type for any others.
+    if (info.ParameterType == SQL_SS_DATETIME)
+    {
+        info.ParameterType = SQL_TYPE_TIMESTAMP;
+        info.ColumnSize    = 23;
+        info.DecimalDigits = 3;
+        info.ssServerType  = SQL_SS_TYPE_DATETIME;
+    }
+}
+
+static bool SetServerType(Cursor* cur, Py_ssize_t index, const ParamInfo& info)
+{
+    // Called after the parameter is bound, since binding resets its IPD record.
+    if (!info.ssServerType)
+        return true;
+
+    SQLHDESC ipd;
+    SQLRETURN ret = SQLGetStmtAttr(cur->hstmt, SQL_ATTR_IMP_PARAM_DESC, &ipd, 0, 0);
+    if (SQL_SUCCEEDED(ret))
+        ret = SQLSetDescField(ipd, (SQLSMALLINT)(index + 1), SQL_CA_SS_SERVER_TYPE,
+                              (SQLPOINTER)(intptr_t)info.ssServerType, SQL_IS_INTEGER);
+    if (!SQL_SUCCEEDED(ret))
+    {
+        RaiseErrorV(0, NotSupportedError,
+                    "Parameter %zd: SQL_SS_DATETIME needs Microsoft's ODBC Driver for SQL Server; "
+                    "this driver does not support SQL_CA_SS_SERVER_TYPE", index + 1);
+        return false;
+    }
+    return true;
+}
+
 // Peek at a Decimal value to get binding needed information without serializing it to a string.
 static bool GetDecimalPrecisionAndScale(PyObject* value, SQLULEN& precision, SQLSMALLINT& scale)
 {
@@ -1797,6 +1831,8 @@ bool BindParameter(Cursor* cur, Py_ssize_t index, ParamInfo& info)
 
     if (UpdateParamInfo(cur, index, &info))
     {
+        ApplyPseudoType(info);
+
         // Reload in case it has changed.
         colsize = info.ColumnSize;
         sqltype = info.ParameterType;
@@ -1834,6 +1870,9 @@ bool BindParameter(Cursor* cur, Py_ssize_t index, ParamInfo& info)
 
     // If this is a TVP, bind its parameters, allocate descriptors for its columns (all as DAE)
     if (sqltype == SQL_SS_TABLE && !BindTVPColumns(cur, index, info))
+        return false;
+
+    if (!SetServerType(cur, index, info))
         return false;
 
     return true;
@@ -2038,6 +2077,8 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
         // The logic is duplicated from BindParameter
         bool scaleSet = false;
         bool overridden = UpdateParamInfo(cur, i, &cur->paramInfos[i], &scaleSet);
+        if (overridden)
+            ApplyPseudoType(cur->paramInfos[i]);
 
         // A driver that reports SQL_DESCRIBE_PARAMETER "N" may still answer SQLDescribeParam, but
         // not reliably: psqlODBC returns a generic numeric(28,6), or the precision and scale of
@@ -2144,6 +2185,8 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
                 SQLSetDescField(desc, i + 1, SQL_DESC_SCALE, (SQLPOINTER)(uintptr_t)cur->paramInfos[i].DecimalDigits, 0);
                 SQLSetDescField(desc, i + 1, SQL_DESC_DATA_PTR, bindptr, 0);
             }
+            if (!SetServerType(cur, i, cur->paramInfos[i]))
+                goto ErrorRet4;
             rowlen += cbValue + sizeof(SQLLEN);
             bindptr += cbValue + sizeof(SQLLEN);
         }
