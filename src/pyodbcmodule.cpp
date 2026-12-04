@@ -571,7 +571,11 @@ static PyObject* mod_connect(PyObject* self, PyObject* args, PyObject* kwargs)
         }
 
         if (PyDict_Size(partsdict.Get()))
+        {
             pConnectString.Attach(MakeConnectionString(pConnectString.Get(), partsdict));
+            if (!pConnectString.IsValid())
+                return 0;  // the keywords cannot be written, or memory ran out
+        }
     }
 
     if (!pConnectString.IsValid())
@@ -1384,6 +1388,64 @@ BOOL WINAPI DllMain(HINSTANCE hMod, DWORD fdwReason, LPVOID lpvReserved)
 #endif
 
 
+static bool ContainsChar(PyObject* str, Py_UCS4 ch)
+{
+    const Py_ssize_t cch = PyUnicode_GET_LENGTH(str);
+    for (Py_ssize_t i = 0; i < cch; i++)
+        if (PyUnicode_READ_CHAR(str, i) == ch)
+            return true;
+    return false;
+}
+
+
+static bool IsBraced(PyObject* value)
+{
+    // Returns true if `value` is enclosed in braces with no closing brace inside it, which is
+    // read as a single attribute value however many semicolons it holds.
+
+    const Py_ssize_t cch = PyUnicode_GET_LENGTH(value);
+    if (cch < 2 || PyUnicode_READ_CHAR(value, 0) != '{' || PyUnicode_READ_CHAR(value, cch - 1) != '}')
+        return false;
+
+    for (Py_ssize_t i = 1; i < cch - 1; i++)
+        if (PyUnicode_READ_CHAR(value, i) == '}')
+            return false;
+
+    return true;
+}
+
+
+static bool CheckConnectionPart(PyObject* key, PyObject* value)
+{
+    // A connection string is a list of "keyword=value" attributes separated by semicolons, so a
+    // keyword or value holding one of those separators is not one attribute: the text after a
+    // semicolon is read as further attributes, and a value that opens a brace it never closes
+    // swallows the attributes written after it.  Raise rather than build a connection string
+    // that asks for something else.
+
+    if (ContainsChar(key, (Py_UCS4)';') || ContainsChar(key, (Py_UCS4)'='))
+    {
+        PyErr_Format(PyExc_ValueError, "Connection keyword %R cannot contain ';' or '='", key);
+        return false;
+    }
+
+    if (IsBraced(value))
+        return true;
+
+    if (ContainsChar(value, (Py_UCS4)';') ||
+        (PyUnicode_GET_LENGTH(value) != 0 && PyUnicode_READ_CHAR(value, 0) == (Py_UCS4)'{'))
+    {
+        // The value is left out of the message: it can be a password.
+        PyErr_Format(PyExc_ValueError,
+                     "The value of connection keyword %R must be enclosed in braces to hold "
+                     "';' or to start with '{'", key);
+        return false;
+    }
+
+    return true;
+}
+
+
 static PyObject* MakeConnectionString(PyObject* existing, PyObject* parts)
 {
     // Creates a connection string from an optional existing connection string plus a dictionary of keyword value
@@ -1414,6 +1476,8 @@ static PyObject* MakeConnectionString(PyObject* existing, PyObject* parts)
     while (PyDict_Next(parts, &pos, &key, &value))
     {
         // key=value;
+        if (!CheckConnectionPart(key, value))
+            return 0;
         length += PyUnicode_GET_LENGTH(key) + 1;
         length += PyUnicode_GET_LENGTH(value) + 1;
         int kind = PyUnicode_KIND(key);
