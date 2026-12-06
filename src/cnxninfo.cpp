@@ -107,9 +107,14 @@ static PyObject* CnxnInfo_New(Connection* cnxn)
     SQLRETURN ret;
     Py_BEGIN_ALLOW_THREADS
 
-    char szVer[20];
+    // SQLGetInfo truncates a value that does not fit the buffer and the driver manager does
+    // not always leave a terminator behind (see SQL_DBMS_NAME below); a driver can also report
+    // success without writing anything.  cch is the untruncated length, so it is not an offset
+    // into the buffer either.  Zero each buffer and leave its last byte out of reach of the
+    // driver manager, so the parsing below stays inside it.
+    char szVer[20] = { 0 };
     SQLSMALLINT cch = 0;
-    ret = SQLGetInfo(cnxn->hdbc, SQL_DRIVER_ODBC_VER, szVer, _countof(szVer), &cch);
+    ret = SQLGetInfo(cnxn->hdbc, SQL_DRIVER_ODBC_VER, szVer, _countof(szVer) - 1, &cch);
     if (SQL_SUCCEEDED(ret))
     {
         char* dot = strchr(szVer, '.');
@@ -121,10 +126,12 @@ static PyObject* CnxnInfo_New(Connection* cnxn)
         }
     }
 
-    char szYN[2];
+    char szYN[2] = { 0 };
     if (SQL_SUCCEEDED(SQLGetInfo(cnxn->hdbc, SQL_DESCRIBE_PARAMETER, szYN, _countof(szYN), &cch)))
         p->supports_describeparam = szYN[0] == 'Y';
 
+    // Clear the previous answer so this one cannot inherit it.
+    szYN[0] = 0;
     if (SQL_SUCCEEDED(SQLGetInfo(cnxn->hdbc, SQL_NEED_LONG_DATA_LEN, szYN, _countof(szYN), &cch)))
         p->need_long_data_len = (szYN[0] == 'Y');
 
@@ -133,7 +140,7 @@ static PyObject* CnxnInfo_New(Connection* cnxn)
     // turns into 0 or a wrong number, so they are read as text.
     // The buffer is large enough for any real name: unixODBC reads past the end of a buffer
     // that a long name ("Microsoft SQL Server" is 20 characters) was truncated to fit.
-    char szDBMS[256];
+    char szDBMS[256] = { 0 };
     if (SQL_SUCCEEDED(SQLGetInfo(cnxn->hdbc, SQL_DBMS_NAME, szDBMS, _countof(szDBMS), &cch)))
     {
         szDBMS[_countof(szDBMS) - 1] = 0;
