@@ -422,7 +422,7 @@ static PyObject* PowerOfTen(Py_ssize_t n)
 // Convert Python object into C data for binding.
 // Output pointer is written to with data, indicator, and updated.
 // Returns false if object could not be converted.
-static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamInfo *pi)
+static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamInfo *pi, PyObject *daeCells)
 {
     PyObject *cls = 0;
     // TODO: Any way to make this a switch (O(1)) or similar instead of if-else chain?
@@ -523,7 +523,10 @@ static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamI
         if (!pi->ColumnSize) // DAE
         {
             DAEParam *pParam = (DAEParam*)*outbuf;
-            Py_INCREF(cell);
+            // Keep the value alive until the batch finishes even if an error stops it before
+            // the driver asks for it, which the consume loop below relies on.
+            if (PyList_Append(daeCells, cell) == -1)
+                return false;
             pParam->cell = cell;
             pParam->maxlen = cur->cnxn->GetMaxLength(pi->ValueType);
             *outbuf += sizeof(DAEParam);
@@ -563,7 +566,11 @@ static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamI
         {
             // DAE
             DAEParam *pParam = (DAEParam*)*outbuf;
-            pParam->cell = encoded.Detach();
+            // Keep the encoded bytes alive until the batch finishes even if an error stops it
+            // before the driver asks for them, which the consume loop below relies on.
+            if (PyList_Append(daeCells, encoded.Get()) == -1)
+                return false;
+            pParam->cell = encoded.Get();
             pParam->maxlen = cur->cnxn->GetMaxLength(pi->ValueType);
             *outbuf += sizeof(DAEParam);
             ind = cur->cnxn->need_long_data_len ? SQL_LEN_DATA_AT_EXEC((SQLLEN)len) : SQL_DATA_AT_EXEC;
@@ -647,7 +654,10 @@ static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamI
         if (!pi->ColumnSize) // DAE
         {
             DAEParam *pParam = (DAEParam*)*outbuf;
-            Py_INCREF(cell);
+            // Keep the value alive until the batch finishes even if an error stops it before
+            // the driver asks for it, which the consume loop below relies on.
+            if (PyList_Append(daeCells, cell) == -1)
+                return false;
             pParam->cell = cell;
             pParam->maxlen = cur->cnxn->GetMaxLength(pi->ValueType);
             *outbuf += sizeof(DAEParam);
@@ -2048,6 +2058,13 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
     if (!Prepare(cur, pSql))
         return false;
 
+    // Holds a reference to each data-at-execution value of the current batch until the batch
+    // finishes, even if an error stops it before the driver asks for the value.  PyToCType
+    // stashes a borrowed pointer to each value in the parameter buffer, which is freed without
+    // decrementing them; without this list those references leak.
+    // https://github.com/mkleehammer/pyodbc/issues/1522
+    Object daeCells;
+
     if (!(cur->paramInfos = (ParamInfo*)PyMem_Malloc(sizeof(ParamInfo) * cur->paramcount)))
     {
         PyErr_NoMemory();
@@ -2110,6 +2127,13 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
     Py_ssize_t r = 0;
     while ( r < rowcount )
     {
+        // Release the previous batch's data-at-execution references and start fresh.
+        if (!daeCells.Attach(PyList_New(0)))
+        {
+            Py_XDECREF(rowseq);
+            goto ErrorRet1;
+        }
+
         // Scan current row to determine C types
         PyObject *currow = *rowptr++;
         // REVIEW: This check is not needed - PySequence_Fast below is sufficient.
@@ -2215,7 +2239,7 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
             pi = &cur->paramInfos[0];
             for (int c = 0; c < cur->paramcount; c++, pi++)
             {
-                if (!PyToCType(cur, &pParamDat, *cells++, pi))
+                if (!PyToCType(cur, &pParamDat, *cells++, pi, daeCells.Get()))
                 {
                     // "schema change" or conversion error. Try again on next batch.
                     rowptr--;
@@ -2421,7 +2445,8 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
                         Py_XDECREF(objCell);
                     }
                 }
-                Py_XDECREF(pInfo->cell);
+                // pInfo->cell is a borrowed pointer owned by daeCells, which releases it when
+                // the batch finishes, so it is not decremented here.
                 rc = SQL_NEED_DATA;
             }
         }
