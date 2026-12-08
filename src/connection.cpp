@@ -855,7 +855,9 @@ static PyObject* Connection_getinfo(PyObject* self, PyObject* args)
     if (i == _countof(aInfoTypes))
         return RaiseErrorV(0, ProgrammingError, "Unsupported getinfo value: %lu", infotype);
 
-    char szBuffer[0x1000];
+    // Zeroed because a driver can report success without filling the buffer, and the fixed
+    // width cases below read it without consulting cch.
+    char szBuffer[0x1000] = { 0 };
     SQLSMALLINT cch = 0;
 
     SQLRETURN ret;

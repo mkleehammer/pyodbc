@@ -600,16 +600,21 @@ static PyObject* mod_drivers(PyObject* self)
     if (!result)
         return 0;
 
-    SQLCHAR szDriverDesc[500];
-    SWORD cbDriverDesc;
-    SWORD cbAttrs;
+    // On truncation SQLDrivers returns the full length rather than what fit, and the driver
+    // manager does not always leave a terminator behind.  Zero the buffer and ask for one byte
+    // less than it holds, so its last byte stays zero and PyUnicode_FromString below cannot
+    // read past the end of it.
+    SQLCHAR szDriverDesc[500] = { 0 };
+    SWORD cbDriverDesc = 0;
+    SWORD cbAttrs = 0;
 
     SQLRETURN ret;
     SQLUSMALLINT nDirection = SQL_FETCH_FIRST;
 
     for (;;)
     {
-        ret = SQLDrivers(henv, nDirection, szDriverDesc, _countof(szDriverDesc), &cbDriverDesc, 0, 0, &cbAttrs);
+        ret = SQLDrivers(henv, nDirection, szDriverDesc, (SQLSMALLINT)(_countof(szDriverDesc) - 1),
+                         &cbDriverDesc, 0, 0, &cbAttrs);
 
         if (!SQL_SUCCEEDED(ret))
             break;
@@ -673,15 +678,17 @@ static PyObject* mod_datasources(PyObject* self, PyObject* args, PyObject* kwarg
 
 // Using a buffer larger than SQL_MAX_DSN_LENGTH + 1 for systems that ignore it.
 #if defined(WIN32) || defined(_WIN32) || defined(__WIN32__) || defined(__NT__)
-    SQLWCHAR szDSN[500];
-    SQLWCHAR szDesc[500];
+    SQLWCHAR szDSN[500] = { 0 };
+    SQLWCHAR szDesc[500] = { 0 };
 #else
-    SQLCHAR szDSN[500];
-    SQLCHAR szDesc[500];
+    SQLCHAR szDSN[500] = { 0 };
+    SQLCHAR szDesc[500] = { 0 };
 #endif
 
-    SWORD cbDSN;
-    SWORD cbDesc;
+    // Zeroed, like the lengths, because a driver manager that truncates does not always leave a
+    // terminator behind and is not guaranteed to write anything at all.
+    SWORD cbDSN = 0;
+    SWORD cbDesc = 0;
 
     SQLUSMALLINT nDirection = nDirectionFirst;
 
@@ -703,8 +710,11 @@ static PyObject* mod_datasources(PyObject* self, PyObject* args, PyObject* kwarg
         PyObject* key = PyUnicode_DecodeUTF16((char*)szDSN, cchDSN * sizeof(wchar_t), "strict", &byteorder);
         PyObject* val = PyUnicode_DecodeUTF16((char*)szDesc, cchDesc * sizeof(wchar_t), "strict", &byteorder);
 #else
-        // UTF-8
-        ret = SQLDataSources(henv, nDirection, szDSN,  _countof(szDSN),  &cbDSN, szDesc, _countof(szDesc), &cbDesc);
+        // UTF-8.  One byte less than each buffer holds, so its last byte stays zero and
+        // PyUnicode_FromString below cannot read past the end of it.
+        ret = SQLDataSources(henv, nDirection,
+                             szDSN,  (SQLSMALLINT)(_countof(szDSN) - 1),  &cbDSN,
+                             szDesc, (SQLSMALLINT)(_countof(szDesc) - 1), &cbDesc);
 
         if (!SQL_SUCCEEDED(ret))
             break;
