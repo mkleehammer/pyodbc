@@ -132,6 +132,25 @@ def test_connect_bad_encoding(connection_string: str):
                        attrs_before={pyodbc.SQL_ATTR_CURRENT_CATALOG: "x"})
 
 
+def test_connect_keyword_not_one_attribute():
+    "A keyword value that would not be read as one connection string attribute is rejected"
+    # Without the check, "me;pwd=secret" adds a pwd attribute of its own.
+    with pytest.raises(ValueError, match="must be enclosed in braces"):
+        pyodbc.connect(driver=DEFAULT_DRIVER, database=':memory:', uid='me;pwd=secret')
+
+    # A value that opens a brace it never closes swallows the attributes written after it.
+    with pytest.raises(ValueError, match="must be enclosed in braces"):
+        pyodbc.connect(driver=DEFAULT_DRIVER, database='{:memory:', uid='me')
+
+    with pytest.raises(ValueError, match="cannot contain"):
+        pyodbc.connect(**{'driver': DEFAULT_DRIVER, 'database;uid': ':memory:'})
+
+    # A value the caller has already enclosed in braces is one attribute, so it is still
+    # passed on and the connection is attempted.
+    with pytest.raises(pyodbc.Error):
+        pyodbc.connect(driver='{no such pyodbc test driver}', pwd='{pa;ss}')
+
+
 def test_attrs_before_sequence_error(connection_string: str):
     "An error reading an attrs_before sequence value propagates"
     class BadSequence:
