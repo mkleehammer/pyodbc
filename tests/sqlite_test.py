@@ -1075,3 +1075,156 @@ def test_nextset_closed_cursor(cursor: pyodbc.Cursor):
     cursor.close()
     with pytest.raises(pyodbc.ProgrammingError, match="closed cursor"):
         cursor.nextset()
+
+
+@pytest.mark.parametrize("action", [
+    lambda cur: cur.execute("select 1"),
+    lambda cur: cur.fetchone(),
+    lambda cur: cur.nextset(),
+    lambda cur: cur.close(),
+], ids=["execute", "fetchone", "nextset", "close"])
+def test_output_converter_uses_cursor(cursor: pyodbc.Cursor, action):
+    "An output converter that calls back into its cursor raises instead of crashing"
+    # The call freed the column buffers the fetch was still reading.
+    def convert(value):
+        action(cursor)
+        return value
+
+    cursor.execute("create table t1(a varchar(10), b varchar(10), c varchar(10))")
+    cursor.execute("insert into t1 values ('1', '2', '3')")
+    cursor.connection.add_output_converter(pyodbc.SQL_VARCHAR, convert)
+    cursor.execute("select a, b, c from t1")
+    with pytest.raises(pyodbc.ProgrammingError, match="code it is running"):
+        cursor.fetchone()
+
+    # The cursor is still usable afterwards.
+    cursor.connection.clear_output_converters()
+    assert tuple(cursor.execute("select a, b, c from t1").fetchone()) == ('1', '2', '3')
+
+
+def test_output_converter_uses_other_cursor(cursor: pyodbc.Cursor):
+    "An output converter may still use another cursor of the same connection"
+    other = cursor.connection.cursor()
+
+    def convert(value):
+        # The result is an integer, which this converter is not registered for.
+        return other.execute("select length(?)", value.decode()).fetchval()
+
+    cursor.execute("create table t1(a varchar(10), b varchar(10))")
+    cursor.execute("insert into t1 values ('1', '22')")
+    cursor.connection.add_output_converter(pyodbc.SQL_VARCHAR, convert)
+    assert tuple(cursor.execute("select a, b from t1").fetchone()) == (1, 2)
+
+
+def test_parameter_uses_cursor(cursor: pyodbc.Cursor):
+    "A parameter whose Python code calls back into its cursor raises instead of crashing"
+    from decimal import Decimal
+
+    class D(Decimal):
+        def as_tuple(self):
+            cursor.execute("select 1, 2, 3 where 1 = ? and 2 = ?", 1, 2)
+            return super().as_tuple()
+
+    cursor.execute("create table t1(a varchar(10), b numeric(10, 2))")
+    with pytest.raises(pyodbc.ProgrammingError, match="code it is running"):
+        cursor.execute("insert into t1 values (?, ?)", 'x', D('1.5'))
+    cursor.execute("insert into t1 values (?, ?)", 'x', Decimal('1.5'))
+
+
+def test_executemany_closed_between_rows(cursor: pyodbc.Cursor):
+    "executemany raises when the parameters' Python code closes the cursor between rows"
+    cursor.execute("create table t1(a varchar(10))")
+
+    def rows():
+        yield ('1',)
+        cursor.close()
+        yield ('2',)
+
+    with pytest.raises(pyodbc.ProgrammingError, match="closed cursor"):
+        cursor.executemany("insert into t1 values (?)", rows())
+
+
+def test_executemany_sequence_closes_cursor(cnxn: pyodbc.Connection):
+    "executemany raises when the parameter list's __len__ or __getitem__ closes the cursor"
+    class Rows(list):
+        def __init__(self, items, cursor, close_in):
+            super().__init__(items)
+            self.cursor = cursor
+            self.close_in = close_in
+
+        def __len__(self):
+            if self.close_in == '__len__':
+                self.cursor.close()
+            return list.__len__(self)
+
+        def __getitem__(self, i):
+            if self.close_in == '__getitem__' and i == 1:
+                self.cursor.close()
+            return list.__getitem__(self, i)
+
+    cnxn.execute("create table t1(a varchar(10))")
+    for close_in in ('__len__', '__getitem__'):
+        cursor = cnxn.cursor()
+        with pytest.raises(pyodbc.ProgrammingError, match="closed cursor"):
+            rows = Rows([("x",), ("y",)], cursor, close_in)
+            cursor.executemany("insert into t1 values (?)", rows)
+
+
+def test_parameter_list_getitem_raises(cursor: pyodbc.Cursor):
+    "An exception from a parameter list's __getitem__ is raised instead of crashing"
+    class Params(list):
+        def __getitem__(self, i):
+            raise ValueError("no parameter")
+
+    cursor.execute("create table t1(a varchar(10))")
+    with pytest.raises(ValueError, match="no parameter"):
+        cursor.execute("insert into t1 values (?)", Params(['x']))
+    with pytest.raises(ValueError, match="no parameter"):
+        cursor.executemany("insert into t1 values (?)", [Params(['x'])])
+    with pytest.raises(ValueError, match="no parameter"):
+        cursor.executemany("insert into t1 values (?)", Params([('x',)]))
+
+
+def test_parameter_list_len_raises(cursor: pyodbc.Cursor):
+    "An exception from a parameter list's __len__ is raised, and the SQL is not run"
+    class Params(list):
+        def __len__(self):
+            raise ValueError("no length")
+
+    cursor.execute("create table t1(a int)")
+    cursor.execute("insert into t1 values (1)")
+    with pytest.raises(ValueError, match="no length"):
+        cursor.execute("delete from t1", Params([2]))
+    assert cursor.execute("select count(*) from t1").fetchval() == 1
+
+
+@pytest.mark.parametrize("method", ["tables", "columns"])
+def test_metadata_codec_uses_cursor(cursor: pyodbc.Cursor, method):
+    "A Python codec decoding column names that calls back into its cursor raises"
+    import codecs
+
+    calls = []
+
+    def decode(data, errors='strict'):
+        calls.append(1)
+        if len(calls) == 2:
+            cursor.close()
+        return codecs.utf_16_le_decode(bytes(data), errors)
+
+    def encode(text, errors='strict'):
+        return codecs.utf_16_le_encode(text, errors)
+
+    def search(name):
+        if name == 'pyodbc_test_reenter':
+            return codecs.CodecInfo(encode, decode, name=name)
+        return None
+
+    codecs.register(search)
+    try:
+        cursor.execute("create table t1(a varchar(10))")
+        cursor.connection.setdecoding(pyodbc.SQL_WMETADATA, encoding='pyodbc_test_reenter',
+                                      ctype=pyodbc.SQL_WCHAR)
+        with pytest.raises(pyodbc.ProgrammingError, match="code it is running"):
+            getattr(cursor, method)()
+    finally:
+        codecs.unregister(search)

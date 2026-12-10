@@ -183,6 +183,14 @@ struct Cursor
     // The messages attribute described in the DB API 2.0 specification.
     // Contains a list of all non-data messages provided by the driver, retrieved using SQLGetDiagRec.
     PyObject* messages;
+
+    // True while execute, executemany, or a fetch is running, and busy_thread is the thread
+    // running it.  These call Python code (output converters, Decimal.as_tuple of a subclass,
+    // __getitem__ of a list subclass) while they use the parameter and column buffers, so a
+    // call on the same cursor from that code would free the buffers under them.  See
+    // CursorBusy in cursor.cpp.
+    bool busy;
+    unsigned long busy_thread;
 };
 
 void GetDiagRecs(Cursor* cur);
