@@ -1023,3 +1023,89 @@ def test_fetch_decimal_as_string_round_trip(cursor: pyodbc.Cursor):
     with pytest.warns(FutureWarning):
         cnxn.fetch_decimal_as_string = True
     assert cnxn.decimal_mode == 'locale'
+
+
+def test_fast_executemany_parameter_uses_cursor(cursor: pyodbc.Cursor):
+    "A parameter whose Python code calls back into its cursor raises instead of crashing"
+    # It freed the parameter array ExecuteMulti was filling.
+    class D(Decimal):
+        def as_tuple(self):
+            cursor.execute("select 1, 2, 3 where 1 = ? and 2 = ?", 1, 2)
+            return super().as_tuple()
+
+    cursor.execute("create table t1(a varchar(10), b numeric(10, 2), c varchar(10))")
+    cursor.fast_executemany = True
+    with pytest.raises(pyodbc.ProgrammingError, match="code it is running"):
+        cursor.executemany("insert into t1 values (?, ?, ?)",
+                           [('1', D('2'), '3'), ('4', D('5'), '6')])
+    cursor.executemany("insert into t1 values (?, ?, ?)", [('1', Decimal('2'), '3')])
+    assert cursor.execute("select b::text from t1").fetchval() == '2.00'
+
+
+def test_fast_executemany_sequence_closes_cursor(cursor: pyodbc.Cursor):
+    "fast_executemany raises when the parameter list's __len__ closes the cursor"
+    cursor.execute("create table t1(a varchar(10))")
+    # A second cursor, since the fixture's teardown uses the first.
+    cursor = cursor.connection.cursor()
+
+    class Rows(list):
+        def __len__(self):
+            cursor.close()
+            return list.__len__(self)
+
+    cursor.fast_executemany = True
+    with pytest.raises(pyodbc.ProgrammingError, match="closed cursor"):
+        cursor.executemany("insert into t1 values (?)", Rows([('x',)]))
+
+
+def test_fast_executemany_parameter_clears_list(cursor: pyodbc.Cursor):
+    "fast_executemany keeps the parameters even if Python code it runs clears their lists"
+    # It read the rows and cells through the lists' item arrays, which clear() freed.
+    rows = [['1', None, '3'], ['4', None, '6']]
+    first = rows[0]
+
+    class D(Decimal):
+        def as_tuple(self):
+            # The first row is being bound when this runs.
+            first.clear()
+            rows.clear()
+            return super().as_tuple()
+
+    rows[0][1] = D('2')
+    rows[1][1] = D('5')
+    cursor.execute("create table t1(a varchar(10), b numeric(10, 2), c varchar(10))")
+    cursor.fast_executemany = True
+    cursor.executemany("insert into t1 values (?, ?, ?)", rows)
+    result = [tuple(r) for r in cursor.execute("select a, b::text, c from t1 order by a")]
+    assert result == [('1', '2.00', '3'), ('4', '5.00', '6')]
+
+
+def test_nextset_metadata_codec_uses_cursor(cursor: pyodbc.Cursor):
+    "A Python codec decoding column names in nextset that calls back into its cursor raises"
+    import codecs
+
+    calls = []
+
+    def decode(data, errors='strict'):
+        calls.append(1)
+        if len(calls) == 2:
+            cursor.close()
+        return codecs.utf_16_le_decode(bytes(data), errors)
+
+    def encode(text, errors='strict'):
+        return codecs.utf_16_le_encode(text, errors)
+
+    def search(name):
+        if name == 'pyodbc_test_reenter':
+            return codecs.CodecInfo(encode, decode, name=name)
+        return None
+
+    codecs.register(search)
+    try:
+        cursor.execute("select 1 as a; select 2 as b, 3 as c, 4 as d")
+        cursor.connection.setdecoding(pyodbc.SQL_WMETADATA, encoding='pyodbc_test_reenter',
+                                      ctype=pyodbc.SQL_WCHAR)
+        with pytest.raises(pyodbc.ProgrammingError, match="code it is running"):
+            cursor.nextset()
+    finally:
+        codecs.unregister(search)

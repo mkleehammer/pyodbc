@@ -2012,7 +2012,7 @@ bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool
     for (Py_ssize_t i = 0; i < cParams; i++)
     {
         Object param(PySequence_GetItem(original_params, i + params_offset));
-        if (!GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
+        if (!param || !GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
         {
             FreeInfos(cur->paramInfos, cParams);
             cur->paramInfos = 0;
@@ -2039,6 +2039,28 @@ bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool
     return true;
 }
 
+
+static PyObject* SequenceTuple(PyObject* seq, const char* message)
+{
+    // Like PySequence_Fast, but returns a new tuple for a list too.  ExecuteMulti keeps
+    // pointers to the items while it calls Python code (Decimal.as_tuple of a subclass, for
+    // example), and that code can clear or resize a list, freeing its item array.
+    if (PyTuple_CheckExact(seq))
+    {
+        Py_INCREF(seq);
+        return seq;
+    }
+
+    Object it(PyObject_GetIter(seq));
+    if (!it)
+    {
+        if (PyErr_ExceptionMatches(PyExc_TypeError))
+            PyErr_SetString(PyExc_TypeError, message);
+        return 0;
+    }
+
+    return PySequence_Tuple(it);
+}
 
 bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
 {
@@ -2095,7 +2117,7 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
         info.guessedScale = -1;
     }
 
-    PyObject *rowseq = PySequence_Fast(paramArrayObj, "Parameter array must be a sequence.");
+    PyObject *rowseq = SequenceTuple(paramArrayObj, "Parameter array must be a sequence.");
     if (!rowseq)
     {
     ErrorRet1:
@@ -2120,7 +2142,7 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
             Py_XDECREF(rowseq);
             goto ErrorRet1;
         }
-        PyObject *colseq = PySequence_Fast(currow, "Row must be a sequence.");
+        PyObject *colseq = SequenceTuple(currow, "Row must be a sequence.");
         if (!colseq)
         {
             goto ErrorRet2;
@@ -2234,7 +2256,7 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
                 break;
             }
             currow = *rowptr++;
-            colseq = PySequence_Fast(currow, "Row must be a sequence.");
+            colseq = SequenceTuple(currow, "Row must be a sequence.");
             if (!colseq)
             {
             ErrorRet5:

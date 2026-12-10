@@ -31,6 +31,7 @@ enum
     CURSOR_REQUIRE_OPEN    = 0x00000003, // includes _CNXN
     CURSOR_REQUIRE_RESULTS = 0x00000007, // includes _OPEN
     CURSOR_RAISE_ERROR     = 0x00000010,
+    CURSOR_ALLOW_BUSY      = 0x00000020, // allow a call from the Python code a busy cursor runs
 };
 
 inline bool StatementIsValid(Cursor* cursor)
@@ -93,6 +94,15 @@ static Cursor* Cursor_Validate(PyObject* obj, DWORD flags)
         }
     }
 
+    if (cursor->busy && !(flags & CURSOR_ALLOW_BUSY) && cursor->busy_thread == PyThread_get_thread_ident())
+    {
+        // Python code run by execute, executemany, or a fetch, such as an output converter, is
+        // calling back into the same cursor.
+        if (flags & CURSOR_RAISE_ERROR)
+            PyErr_SetString(ProgrammingError, "The cursor cannot be used by code it is running, such as an output converter.");
+        return 0;
+    }
+
     if (IsSet(flags, CURSOR_REQUIRE_RESULTS) && cursor->colinfos == 0)
     {
         if (flags & CURSOR_RAISE_ERROR)
@@ -102,6 +112,31 @@ static Cursor* Cursor_Validate(PyObject* obj, DWORD flags)
 
     return cursor;
 }
+
+
+class CursorBusy
+{
+    // Marks a cursor busy for the current thread while execute, executemany, or a fetch runs,
+    // so that Cursor_Validate rejects calls on it from Python code they run.  Only the
+    // outermost one sets and clears the flag.
+public:
+    CursorBusy(Cursor* cur) : cur(cur), owner(!cur->busy)
+    {
+        if (owner)
+        {
+            cur->busy = true;
+            cur->busy_thread = PyThread_get_thread_ident();
+        }
+    }
+    ~CursorBusy()
+    {
+        if (owner)
+            cur->busy = false;
+    }
+private:
+    Cursor* cur;
+    bool owner;
+};
 
 
 inline bool IsNumericType(SQLSMALLINT sqltype)
@@ -140,6 +175,9 @@ static bool create_name_map(Cursor* cur, SQLSMALLINT field_count, bool lower)
     size_t cbChar = sizeof(uint16_t);
     if (enc.optenc == OPTENC_UTF32 || enc.optenc == OPTENC_UTF32LE || enc.optenc == OPTENC_UTF32BE)
         cbChar = 4;
+
+    // Decoding a column name with a codec written in Python runs Python code.
+    CursorBusy busy(cur);
 
     assert(cur->hstmt != SQL_NULL_HANDLE && cur->colinfos != 0);
 
@@ -504,7 +542,7 @@ static PyObject* Cursor_close(PyObject* self, PyObject* args)
 
 static void Cursor_dealloc(Cursor* cursor)
 {
-    if (Cursor_Validate((PyObject*)cursor, CURSOR_REQUIRE_CNXN))
+    if (Cursor_Validate((PyObject*)cursor, CURSOR_REQUIRE_CNXN | CURSOR_ALLOW_BUSY))
     {
         closeimpl(cursor);
     }
@@ -809,7 +847,15 @@ static PyObject* CancelDataAtExec(Cursor* cur, PyObject* result)
     return result;
 }
 
+static PyObject* execute_(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first);
+
 static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first)
+{
+    CursorBusy busy(cur);
+    return execute_(cur, pSql, params, skip_first);
+}
+
+static PyObject* execute_(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first)
 {
     // Internal function to execute SQL, called by .execute and .executemany.
     //
@@ -835,7 +881,15 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
     // Normalize the parameter variables.
 
     int        params_offset = skip_first ? 1 : 0;
-    Py_ssize_t cParams       = params == 0 ? 0 : PySequence_Length(params) - params_offset;
+    Py_ssize_t cParams       = 0;
+    if (params)
+    {
+        // A list subclass's __len__ can raise.
+        cParams = PySequence_Length(params);
+        if (cParams < 0)
+            return 0;
+        cParams -= params_offset;
+    }
 
     SQLRETURN ret = 0;
 
@@ -1233,6 +1287,12 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
     if (IsSequence(param_seq))
     {
         Py_ssize_t c = PySequence_Size(param_seq);
+        if (c < 0)
+            return 0;
+
+        // The sequence's __len__ may have closed the cursor.
+        if (!Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR))
+            return 0;
 
         if (c == 0)
         {
@@ -1241,6 +1301,7 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
         }
         if (cursor->fastexecmany)
         {
+            CursorBusy busy(cursor);
             free_results(cursor, FREE_STATEMENT | KEEP_PREPARED);
             if (!ExecuteMulti(cursor, pSql, param_seq))
                 return 0;
@@ -1250,6 +1311,19 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
             for (Py_ssize_t i = 0; i < c; i++)
             {
                 PyObject* params = PySequence_GetItem(param_seq, i);
+                if (!params)
+                {
+                    cursor->rowcount = -1;
+                    return 0;
+                }
+
+                // The sequence's __getitem__ may have closed the cursor.
+                if (!Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR))
+                {
+                    Py_DECREF(params);
+                    return 0;
+                }
+
                 PyObject* result = execute(cursor, pSql, params, false);
                 bool success = result != 0;
                 Py_XDECREF(result);
@@ -1280,6 +1354,10 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
 
         while (params.Attach(PyIter_Next(iter)))
         {
+            // The iterator may have closed the cursor.
+            if (!Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR))
+                return 0;
+
             PyObject* result = execute(cursor, pSql, params, false);
             bool success = result != 0;
             Py_XDECREF(result);
@@ -1335,7 +1413,15 @@ static PyObject* Cursor_setinputsizes(PyObject* self, PyObject* sizes)
     Py_RETURN_NONE;
 }
 
+static PyObject* Cursor_fetch_(Cursor* cur, bool allow_dict);
+
 static PyObject* Cursor_fetch(Cursor* cur, bool allow_dict = true)
+{
+    CursorBusy busy(cur);
+    return Cursor_fetch_(cur, allow_dict);
+}
+
+static PyObject* Cursor_fetch_(Cursor* cur, bool allow_dict)
 {
     // Internal function to fetch a single row and construct a Row object from it.  Used by all of the fetching
     // functions.
@@ -1690,6 +1776,9 @@ static PyObject* Cursor_tablePrivileges(PyObject* self, PyObject* args, PyObject
     if (!cur)
         return 0;
 
+    // Encoding the names with a codec written in Python runs Python code.
+    CursorBusy busy(cur);
+
     if (!free_results(cur, FREE_STATEMENT | FREE_PREPARED))
         return 0;
 
@@ -1908,6 +1997,10 @@ static PyObject* Cursor_statistics(PyObject* self, PyObject* args, PyObject* kwa
     Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR);
     if (!cur)
         return 0;
+
+    // Encoding the names with a codec written in Python, and the truth value of an argument,
+    // run Python code.
+    CursorBusy busy(cur);
 
     if (!free_results(cur, FREE_STATEMENT | FREE_PREPARED))
         return 0;
@@ -2312,6 +2405,9 @@ static PyObject* Cursor_nextset(PyObject* self, PyObject* args)
     if (!cur)
         return 0;
 
+    // Reading the diagnostics and the column names can run Python code (a codec).
+    CursorBusy busy(cur);
+
     SQLRETURN ret = 0;
 
     Py_BEGIN_ALLOW_THREADS
@@ -2586,7 +2682,7 @@ static const char* commit_doc =
 
 static PyObject* Cursor_commit(PyObject* self, PyObject* args)
 {
-    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR);
+    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR | CURSOR_ALLOW_BUSY);
     if (!cur)
         return 0;
     return Connection_endtrans(cur->cnxn, SQL_COMMIT);
@@ -2598,7 +2694,7 @@ static char rollback_doc[] =
 
 static PyObject* Cursor_rollback(PyObject* self, PyObject* args)
 {
-    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR);
+    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR | CURSOR_ALLOW_BUSY);
     if (!cur)
         return 0;
     return Connection_endtrans(cur->cnxn, SQL_ROLLBACK);
@@ -2617,7 +2713,7 @@ static char cancel_doc[] =
 static PyObject* Cursor_cancel(PyObject* self, PyObject* args)
 {
     UNUSED(args);
-    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR);
+    Cursor* cur = Cursor_Validate(self, CURSOR_REQUIRE_OPEN | CURSOR_RAISE_ERROR | CURSOR_ALLOW_BUSY);
     if (!cur)
         return 0;
 
@@ -3033,6 +3129,8 @@ Cursor_New(Connection* cnxn)
         cur->fastexecmany      = 0;
         cur->rows_as_dicts     = 0;
         cur->messages          = Py_None;
+        cur->busy              = false;
+        cur->busy_thread       = 0;
 
         Py_INCREF(cnxn);
         Py_INCREF(cur->description);
