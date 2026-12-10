@@ -2267,7 +2267,7 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
             if (PySequence_Fast_GET_SIZE(colseq) != cur->paramcount)
             {
                 RaiseErrorV(0, ProgrammingError, "Expected %d parameters, supplied %zd", cur->paramcount, PySequence_Fast_GET_SIZE(colseq));
-                Py_XDECREF(colseq);
+                // ErrorRet3 releases colseq.
                 goto ErrorRet5;
             }
             cells = PySequence_Fast_ITEMS(colseq);

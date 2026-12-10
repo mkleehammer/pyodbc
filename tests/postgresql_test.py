@@ -4,7 +4,7 @@ Unit tests for PostgreSQL
 # -*- coding: utf-8 -*-
 
 import ctypes
-import os, random, uuid
+import os, random, sys, uuid
 from decimal import Decimal
 from typing import Iterator
 
@@ -1109,3 +1109,19 @@ def test_nextset_metadata_codec_uses_cursor(cursor: pyodbc.Cursor):
             cursor.nextset()
     finally:
         codecs.unregister(search)
+
+
+@pytest.mark.parametrize("width", [3, 25])
+@pytest.mark.parametrize("kind", [tuple, list])
+def test_fast_executemany_row_wrong_length(cursor: pyodbc.Cursor, kind, width):
+    "A later row with the wrong number of parameters raises without dropping a reference"
+    # The error path released the row twice, so the caller's row lost a reference each time
+    # and was freed while still in use.
+    cursor.execute("create table t1(a varchar(10), b varchar(10))")
+    cursor.fast_executemany = True
+    bad = kind(['x'] * width)
+    before = sys.getrefcount(bad)
+    for _ in range(5):
+        with pytest.raises(pyodbc.ProgrammingError, match="Expected 2 parameters"):
+            cursor.executemany("insert into t1 values (?, ?)", [kind(['a', 'b']), bad])
+    assert sys.getrefcount(bad) == before
