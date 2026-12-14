@@ -1038,6 +1038,22 @@ def test_catalog_unencodable_name(cursor: pyodbc.Cursor, encoding):
         cursor.columns(table="t\ud800")
 
 
+@pytest.mark.parametrize("method,args", [
+    ("execute", ("select 1",)),
+    ("execute", ("select ?", 1)),
+    ("statistics", ("t1",)),
+    ("tablePrivileges", ("t1",)),
+])
+def test_encoding_must_return_bytes(cursor: pyodbc.Cursor, method, args):
+    "A codec that does not return bytes raises instead of being read as bytes"
+    # rot13 is a registered codec, but it encodes str to str.  Its result used to be read
+    # with the PyBytes macros, so the driver was given a pointer into the str object and a
+    # length taken from another of its fields.
+    cursor.connection.setencoding(encoding='rot13')
+    with pytest.raises(TypeError, match="did not return bytes"):
+        getattr(cursor, method)(*args)
+
+
 @pytest.mark.parametrize("sep", ["]", "z-a", "\\", "^"])
 def test_set_decimal_separator_regex_characters(sep):
     # The separator was put into a regular expression character class unescaped, so "]" broke
