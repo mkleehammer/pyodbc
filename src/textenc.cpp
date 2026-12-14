@@ -88,6 +88,17 @@ PyObject* TextEnc::Encode(PyObject* obj) const
         PyErr_Clear();
     }
 
+    if (bytes && !PyBytes_Check(bytes))
+    {
+        // The callers read the result with the PyBytes macros, so a codec that returns
+        // something else would have them read another object's memory as the buffer and its
+        // length.  PyCodec_Encode, unlike PyUnicode_AsEncodedString, does not check that the
+        // codec is a text encoding: rot13, for one, returns a str.
+        PyErr_Format(PyExc_TypeError, "Encoding '%s' did not return bytes", name);
+        Py_DECREF(bytes);
+        return 0;
+    }
+
     return bytes;
 }
 
