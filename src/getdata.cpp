@@ -337,6 +337,13 @@ static PyObject* GetBinary(Cursor* cur, Py_ssize_t iCol)
 
 static PyObject* GetDataUser(Cursor* cur, Py_ssize_t iCol, PyObject* func)
 {
+    // `func` is borrowed from the connection's converter map, which holds the only
+    // reference to it.  Take one for the rest of this function: ReadVarColumn releases the
+    // GIL, so another thread can clear the map, or close the connection, before the call
+    // below.
+    Py_INCREF(func);
+    Object converter(func);
+
     bool isNull = false;
     byte* pbData = 0;
     Py_ssize_t cbData = 0;
