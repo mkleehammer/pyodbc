@@ -261,10 +261,6 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
         if (!preconn_keepalives)
             return 0;
 
-        Py_ssize_t pos = 0;
-        PyObject* key = 0;
-        PyObject* value = 0;
-
         Object encodingholder;
         char *strencoding = 0;
         if (encoding && PyUnicode_Check(encoding))
@@ -285,8 +281,26 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
             strencoding = PyBytes_AS_STRING(encoding);
         }
 
-        while (PyDict_Next(attrs_before, &pos, &key, &value))
+        // Applying an attribute runs Python code: the length and the items of a sequence
+        // value.  That code can empty attrs_before, dropping the last reference to a value we
+        // are in the middle of reading, so walk a snapshot that keeps each key and value alive.
+
+        Object items(PyDict_Items(attrs_before));
+        if (!items)
         {
+            Py_DECREF(preconn_keepalives);
+            Py_BEGIN_ALLOW_THREADS
+            SQLFreeHandle(SQL_HANDLE_DBC, hdbc);
+            Py_END_ALLOW_THREADS
+            return 0;
+        }
+
+        for (Py_ssize_t i = 0, c = PyList_GET_SIZE(items.Get()); i < c; i++)
+        {
+            PyObject* item  = PyList_GET_ITEM(items.Get(), i);
+            PyObject* key   = PyTuple_GET_ITEM(item, 0);
+            PyObject* value = PyTuple_GET_ITEM(item, 1);
+
             SQLINTEGER ikey = 0;
 
             if (PyLong_Check(key))
