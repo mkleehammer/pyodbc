@@ -395,11 +395,20 @@ static PyObject* _CheckAttrsDict(PyObject* attrs)
     if (PyDict_Size(attrs) == 0)
         return 0;
 
-    Py_ssize_t pos = 0;
-    PyObject* key = 0;
-    PyObject* value = 0;
-    while (PyDict_Next(attrs, &pos, &key, &value))
+    // Checking a value runs Python code: the length and the items of a sequence value.  That
+    // code can empty this dictionary, dropping the last reference to a value we are in the
+    // middle of reading, so walk a snapshot that keeps each key and value alive.
+
+    Object items(PyDict_Items(attrs));
+    if (!items)
+        return 0;
+
+    for (Py_ssize_t i = 0, c = PyList_GET_SIZE(items.Get()); i < c; i++)
     {
+        PyObject* item  = PyList_GET_ITEM(items.Get(), i);
+        PyObject* key   = PyTuple_GET_ITEM(item, 0);
+        PyObject* value = PyTuple_GET_ITEM(item, 1);
+
         if (!PyLong_Check(key))
             return PyErr_Format(PyExc_TypeError, "Attribute dictionary keys must be integers");
 

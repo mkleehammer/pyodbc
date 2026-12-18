@@ -154,6 +154,40 @@ def test_attrs_before_key_out_of_range(connection_string: str, key):
         pyodbc.connect(connection_string, attrs_before={key: 1})
 
 
+@pytest.mark.parametrize('walk', [1, 2])
+def test_attrs_before_value_dropped(connection_string: str, walk):
+    "An attrs_before value stays alive while it is read, even if the dictionary is emptied"
+    # Reading a sequence value runs that value's own Python code, and attrs_before is walked
+    # twice: once to check it and once to apply it.  Both walks used to hold the value as a
+    # borrowed pointer, so emptying the dictionary freed the value mid-read.
+    attrs = {}
+    decoys = []
+    walks = []
+
+    class Decoy:
+        # same layout as Attr, so these are likely to land in the freed block
+        __slots__ = ('a', 'b')
+
+    class Attr:
+        __slots__ = ('a', 'b')
+
+        def __len__(self):
+            walks.append(1)
+            return 3
+
+        def __getitem__(self, i):
+            if len(walks) == walk:
+                if i == 0:
+                    attrs.clear()  # drops the dictionary's only reference to self
+                else:
+                    decoys.extend(Decoy() for _ in range(20000))
+            return 1
+
+    attrs[pyodbc.SQL_ATTR_LOGIN_TIMEOUT] = Attr()
+    pyodbc.connect(connection_string, attrs_before=attrs).close()
+    assert len(walks) == walk
+
+
 def test_set_attr_errors(cnxn: pyodbc.Connection):
     "set_attr raises for values it can't pass and for a closed connection"
     with pytest.raises(UnicodeEncodeError):
