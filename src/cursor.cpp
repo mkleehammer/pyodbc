@@ -267,14 +267,17 @@ static bool create_name_map(Cursor* cur, SQLSMALLINT field_count, bool lower)
             }
         }
 
-        colinfo = Py_BuildValue("(OOOiiiO)",
+        // nColSize is a SQLULEN.  An int holds neither a size the driver reports above
+        // 2147483647, such as MySQL's 4294967295 for LONGTEXT, nor SQL_NO_TOTAL where SQLULEN
+        // is 64 bits.
+        colinfo = Py_BuildValue("(OOOnniO)",
                                 name.Get(),
-                                type,                // type_code
-                                Py_None,             // display size
-                                (int)nColSize,       // internal_size
-                                (int)nColSize,       // precision
-                                (int)cDecimalDigits, // scale
-                                nullable_obj);       // null_ok
+                                type,                 // type_code
+                                Py_None,              // display size
+                                (Py_ssize_t)nColSize, // internal_size
+                                (Py_ssize_t)nColSize, // precision
+                                (int)cDecimalDigits,  // scale
+                                nullable_obj);        // null_ok
         if (!colinfo)
             goto done;
 
@@ -1099,9 +1102,9 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
     if (!SQL_SUCCEEDED(ret))
         return RaiseErrorFromHandle(cur->cnxn, "SQLRowCount", cur->cnxn->hdbc, cur->hstmt);
 
-    cur->rowcount = (int)cRows;
+    cur->rowcount = (Py_ssize_t)cRows;
 
-    TRACE("SQLRowCount: %d\n", cRows);
+    TRACE("SQLRowCount: %ld\n", (long)cRows);
 
     SQLSMALLINT cCols = 0;
     Py_BEGIN_ALLOW_THREADS
@@ -2406,7 +2409,7 @@ static PyObject* Cursor_nextset(PyObject* self, PyObject* args)
     Py_BEGIN_ALLOW_THREADS
     ret = SQLRowCount(cur->hstmt, &cRows);
     Py_END_ALLOW_THREADS
-    cur->rowcount = (int)cRows;
+    cur->rowcount = (Py_ssize_t)cRows;
 
     if (!SQL_SUCCEEDED(ret))
         return RaiseErrorFromHandle(cur->cnxn, "SQLRowCount", cur->cnxn->hdbc, cur->hstmt);
@@ -2721,7 +2724,7 @@ static char rowsasdicts_doc[] = "If True, rows are returned as dicts instead of 
 
 static PyMemberDef Cursor_members[] =
 {
-    {"rowcount",    T_INT,       offsetof(Cursor, rowcount),        READONLY, rowcount_doc },
+    {"rowcount",    T_PYSSIZET,  offsetof(Cursor, rowcount),        READONLY, rowcount_doc },
     {"description", T_OBJECT_EX, offsetof(Cursor, description),     READONLY, description_doc },
     {"arraysize",   T_INT,       offsetof(Cursor, arraysize),       0,        arraysize_doc },
     {"connection",  T_OBJECT_EX, offsetof(Cursor, cnxn),            READONLY, connection_doc },
