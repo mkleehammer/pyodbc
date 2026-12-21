@@ -885,7 +885,9 @@ static PyObject* Connection_getinfo(PyObject* self, PyObject* args)
     case GI_UINTEGER:
     {
         SQLUINTEGER n = *(SQLUINTEGER*)szBuffer; // Does this work on PPC or do we need a union?
-        result = PyLong_FromLong((long)n);
+        // long is 32 bits on Windows, where a value with the high bit set, such as a
+        // SQL_MAX_CHAR_LITERAL_LEN of 2147483648, came back negative.
+        result = PyLong_FromUnsignedLong((unsigned long)n);
         break;
     }
 

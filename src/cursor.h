@@ -166,8 +166,9 @@ struct Cursor
 
     int arraysize;
 
-    // The Cursor.rowcount attribute from the DB API specification.
-    int rowcount;
+    // The Cursor.rowcount attribute from the DB API specification.  SQLRowCount reports a
+    // SQLLEN, which an int cannot hold on a 64-bit platform.
+    Py_ssize_t rowcount;
 
     // A dictionary that maps from column name (str) to index into the result columns (int).  This is
     // constructed during an execute and shared with each row (reference counted) to implement accessing results by
