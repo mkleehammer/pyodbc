@@ -16,7 +16,8 @@
 #include "pyodbcmodule.h"
 #include "errors.h"
 #include "cnxninfo.h"
-
+#include "dbspecific.h"
+#include "bcpsession.h"
 
 static char connection_doc[] =
     "Connection objects manage connections to the database.\n"
@@ -361,6 +362,7 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
     cnxn->readvar_initsize = 4096;
     cnxn->compat_diagrec_byte_length = false;
     cnxn->handle_lock = PyThread_allocate_lock();
+    cnxn->bcp          = NULL;
 
     cnxn->attrs_before = attrs_before_o.Detach();
     cnxn->decimal_mode = DECIMAL_MODE_BINARY;
@@ -531,6 +533,7 @@ static int Connection_clear(PyObject* self)
     // method.)
 
     Connection* cnxn = (Connection*)self;
+    BcpState* bcp = 0;
 
     if (cnxn->hdbc != SQL_NULL_HANDLE)
     {
@@ -538,17 +541,31 @@ static int Connection_clear(PyObject* self)
         // waits for a Cursor.cancel using one of them.
         AcquireHandleLock(cnxn);
 
-        // Another thread may have closed the connection while this one waited for the lock.
+        // Another thread may have closed the connection while this one waited for the lock.  The
+        // BCP state is taken along with the handle, so only the thread that frees one uses the
+        // other.
         HDBC hdbc = cnxn->hdbc;
         cnxn->hdbc = SQL_NULL_HANDLE;
+        bcp = cnxn->bcp;
+        cnxn->bcp = 0;
 
         if (hdbc != SQL_NULL_HANDLE)
         {
             TRACE("cnxn.clear cnxn=%p hdbc=%d\n", cnxn, hdbc);
 
+            // A bulk copy still in progress would survive SQLDisconnect in the connection pool,
+            // holding its locks, so it is ended and its rows are rolled back.
+            bool copying = bcp && bcp->sessionOpen;
+
             Py_BEGIN_ALLOW_THREADS
-            if (cnxn->nAutoCommit == SQL_AUTOCOMMIT_OFF)
+            if (copying)
+                bcp->procs.bcp_done(hdbc);
+
+            if (cnxn->nAutoCommit == SQL_AUTOCOMMIT_OFF || (copying && bcp->ownsTransaction))
                 SQLEndTran(SQL_HANDLE_DBC, hdbc, SQL_ROLLBACK);
+
+            if (copying && bcp->ownsTransaction)
+                SQLSetConnectAttr(hdbc, SQL_ATTR_AUTOCOMMIT, (SQLPOINTER)SQL_AUTOCOMMIT_ON, SQL_IS_UINTEGER);
 
             SQLDisconnect(hdbc);
             SQLFreeHandle(SQL_HANDLE_DBC, hdbc);
@@ -578,6 +595,9 @@ static int Connection_clear(PyObject* self)
 
     Py_XDECREF(cnxn->map_sqltype_to_converter);
     cnxn->map_sqltype_to_converter = 0;
+
+    if (bcp)
+        BcpFreeState(bcp);
 
     return 0;
 }
@@ -996,7 +1016,16 @@ static int Connection_setautocommit(PyObject* self, PyObject* value, void* closu
         return -1;
     }
 
-    uintptr_t nAutoCommit = PyObject_IsTrue(value) ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
+    const int on = PyObject_IsTrue(value);
+    if (on < 0 || !Connection_Validate(self))
+        return -1;
+    if (cnxn->bcp && cnxn->bcp->sessionOpen)
+    {
+        PyErr_SetString(ProgrammingError, "Cannot change autocommit while a BCP session is open.");
+        return -1;
+    }
+
+    uintptr_t nAutoCommit = on ? SQL_AUTOCOMMIT_ON : SQL_AUTOCOMMIT_OFF;
     SQLRETURN ret;
     Py_BEGIN_ALLOW_THREADS
     ret = SQLSetConnectAttr(cnxn->hdbc, SQL_ATTR_AUTOCOMMIT, (SQLPOINTER)nAutoCommit, SQL_IS_UINTEGER);
@@ -1687,24 +1716,201 @@ static PyObject* Connection_exit(PyObject* self, PyObject* args)
     Py_RETURN_NONE;
 }
 
+static char bcp_init_doc[] =
+"bcp_init(table, direction=DB_IN, batch_rows=0, keep_nulls=False, hints=None, max_errors=0) -> None\n"
+"\n"
+"Opens a SQL Server bulk copy (BCP) session loading rows into a table.  The connection must have\n"
+"been opened with attrs_before={pyodbc.SQL_COPT_SS_BCP: pyodbc.SQL_BCP_ON}.  Connection pooling\n"
+"matches on the connection string alone, so give BCP connections their own (e.g. a distinct APP=)\n"
+"or a pooled connection opened without the attribute may be returned.  Bind the columns with\n"
+"bcp_bind_columns(), send each row with bcp_setrow() and bcp_sendrow(), and finish with bcp_done().\n"
+"In autocommit mode bcp_batch() and bcp_done() commit the rows sent so far; if the connection is\n"
+"closed first, the rows sent since the last batch are discarded.\n"
+"\n"
+"Arguments:\n"
+"  table      : The destination table, named as in T-SQL (e.g. 'dbo.MyTable').\n"
+"  direction  : Must be pyodbc.DB_IN: only loading into a table is supported.\n"
+"  batch_rows : If positive, bcp_sendrow() calls bcp_batch() after every batch_rows rows.\n"
+"  keep_nulls : If true, None is stored as NULL even in a column with a DEFAULT, as an INSERT\n"
+"               would store it; otherwise BCP stores the column's default.\n"
+"  hints      : BCP hints, e.g. 'TABLOCK'.  BCP checks CHECK constraints and fires triggers only\n"
+"               when given 'CHECK_CONSTRAINTS' and 'FIRE_TRIGGERS'.  A fired trigger that rolls\n"
+"               back the load leaves the connection unusable while the session runs in a\n"
+"               transaction (always, in either commit mode): the driver loses track of it.\n"
+"  max_errors : If positive, passed to bcp_control(BCPMAXERRS).";
+
+static PyObject* Connection_bcp_init(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    PyObject* table = 0;
+    int direction = DB_IN;
+    long batch_rows = 0;
+    int keep_nulls = 0;
+    PyObject* hints = Py_None;
+    long max_errors = 0;
+
+    static char* kwlist[] = {"table", "direction", "batch_rows", "keep_nulls", "hints", "max_errors", NULL};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "U|ilpOl", kwlist,
+                                     &table, &direction, &batch_rows, &keep_nulls, &hints, &max_errors))
+        return 0;
+    if (direction != DB_IN)
+    {
+        PyErr_SetString(PyExc_ValueError, "Only DB_IN is supported.");
+        return 0;
+    }
+    if (batch_rows < 0 || max_errors < 0)
+    {
+        PyErr_SetString(PyExc_ValueError, "batch_rows and max_errors must not be negative.");
+        return 0;
+    }
+    if (hints != Py_None && !PyUnicode_Check(hints))
+    {
+        PyErr_SetString(PyExc_TypeError, "hints must be a str or None.");
+        return 0;
+    }
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn || !BcpInit(cnxn, table, batch_rows, keep_nulls != 0, hints, max_errors))
+        return 0;
+    Py_RETURN_NONE;
+}
+
+static char bcp_bind_columns_doc[] =
+"bcp_bind_columns(types) -> BCPContext\n"
+"\n"
+"Binds one buffer per table column for the open BCP session, in table column order, and returns\n"
+"the context to pass to bcp_setrow().  Columns can be bound once per session.\n"
+"\n"
+"Arguments:\n"
+"  types : One host type per column.  Each takes these Python values (or None for NULL):\n"
+"            pyodbc.SQLBIT       True, False, 0 or 1\n"
+"            pyodbc.SQLINT2, pyodbc.SQLINT4, pyodbc.SQLINT8   int\n"
+"            pyodbc.SQLFLT4, pyodbc.SQLFLT8                   float\n"
+"            pyodbc.SQLNCHAR     str, sent as UTF-16\n"
+"            pyodbc.SQLCHARACTER bytes encoded in the client's code page, or ASCII str\n"
+"            pyodbc.SQLBINARY    bytes or bytearray\n"
+"            pyodbc.SQLUNIQUEID  uuid.UUID, or its 16 bytes_le\n"
+"\n"
+"Usage:\n"
+"  conn.bcp_init('dbo.MyTable')\n"
+"  ctx = conn.bcp_bind_columns([pyodbc.SQLINT4, pyodbc.SQLNCHAR])\n"
+"  for row in rows:\n"
+"      conn.bcp_setrow(ctx, row)\n"
+"      conn.bcp_sendrow()\n"
+"  count = conn.bcp_done()";
+
+static PyObject* Connection_bcp_bind_columns(PyObject* self, PyObject* args, PyObject* kwargs)
+{
+    PyObject* types = 0;
+    static char* kwlist[] = {"types", NULL};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O", kwlist, &types))
+        return 0;
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn)
+        return 0;
+    return BcpBindColumns(cnxn, types);
+}
+
+static char bcp_setrow_doc[] =
+"bcp_setrow(ctx, row) -> None\n"
+"\n"
+"Converts one row of values into the buffers bound by bcp_bind_columns(); bcp_sendrow() then\n"
+"sends it.\n"
+"\n"
+"Arguments:\n"
+"  ctx : The context returned by bcp_bind_columns().\n"
+"  row : A tuple or list with one value per bound column.";
+
+static PyObject* Connection_bcp_setrow(PyObject* self, PyObject* args)
+{
+    PyObject* cap = 0;
+    PyObject* row = 0;
+    if (!PyArg_ParseTuple(args, "OO", &cap, &row))
+        return 0;
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn || !BcpSetRow(cnxn, cap, row))
+        return 0;
+    Py_RETURN_NONE;
+}
+
+static char bcp_sendrow_doc[] =
+"bcp_sendrow() -> None\n"
+"\n"
+"Sends the row prepared by bcp_setrow(), ending a batch if bcp_init's batch_rows is reached.\n"
+"Each row needs its own successful bcp_setrow() first.";
+
+static PyObject* Connection_bcp_sendrow(PyObject* self, PyObject* args)
+{
+    UNUSED(args);
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn || !BcpSendRow(cnxn))
+        return 0;
+    Py_RETURN_NONE;
+}
+
+static char bcp_batch_doc[] =
+"bcp_batch([ctx]) -> int\n"
+"\n"
+"Ends the current batch: the server stores the rows sent since the last batch, committing them\n"
+"in autocommit mode.  Returns the number of rows in the batch.  The optional ctx is checked\n"
+"to be the bound context.";
+
+static PyObject* Connection_bcp_batch(PyObject* self, PyObject* args)
+{
+    PyObject* cap = 0;
+    if (!PyArg_ParseTuple(args, "|O", &cap))
+        return 0;
+
+    Connection* cnxn = Connection_Validate(self);
+    DBINT rows = 0;
+    if (!cnxn || !BcpBatch(cnxn, cap, &rows))
+        return 0;
+    return PyLong_FromLong((long)rows);
+}
+
+static char bcp_done_doc[] =
+"bcp_done() -> int\n"
+"\n"
+"Ends the BCP session, storing the rows sent since the last batch, and returns their number.\n"
+"In autocommit mode they are committed; in manual-commit mode they join the open transaction.";
+
+static PyObject* Connection_bcp_done(PyObject* self, PyObject* args)
+{
+    UNUSED(args);
+
+    Connection* cnxn = Connection_Validate(self);
+    DBINT rows = 0;
+    if (!cnxn || !BcpDone(cnxn, &rows))
+        return 0;
+    return PyLong_FromLong((long)rows);
+}
 
 static struct PyMethodDef Connection_methods[] =
 {
-    { "cursor",                  Connection_cursor,          METH_NOARGS,  cursor_doc     },
-    { "close",                   Connection_close,           METH_NOARGS,  close_doc      },
-    { "execute",                 Connection_execute,         METH_VARARGS, execute_doc    },
-    { "commit",                  Connection_commit,          METH_NOARGS,  commit_doc     },
-    { "rollback",                Connection_rollback,        METH_NOARGS,  rollback_doc   },
-    { "getinfo",                 Connection_getinfo,         METH_VARARGS, getinfo_doc    },
-    { "add_output_converter",    Connection_conv_add,        METH_VARARGS, conv_add_doc   },
-    { "remove_output_converter", Connection_conv_remove,     METH_VARARGS, conv_remove_doc },
-    { "get_output_converter",    Connection_conv_get,        METH_VARARGS, conv_get_doc },
-    { "clear_output_converters", Connection_conv_clear,      METH_NOARGS,  conv_clear_doc },
+    { "cursor",                  Connection_cursor,          METH_NOARGS,  cursor_doc       },
+    { "close",                   Connection_close,           METH_NOARGS,  close_doc        },
+    { "execute",                 Connection_execute,         METH_VARARGS, execute_doc      },
+    { "commit",                  Connection_commit,          METH_NOARGS,  commit_doc       },
+    { "rollback",                Connection_rollback,        METH_NOARGS,  rollback_doc     },
+    { "getinfo",                 Connection_getinfo,         METH_VARARGS, getinfo_doc      },
+    { "add_output_converter",    Connection_conv_add,        METH_VARARGS, conv_add_doc     },
+    { "remove_output_converter", Connection_conv_remove,     METH_VARARGS, conv_remove_doc  },
+    { "get_output_converter",    Connection_conv_get,        METH_VARARGS, conv_get_doc     },
+    { "clear_output_converters", Connection_conv_clear,      METH_NOARGS,  conv_clear_doc   },
     { "setdecoding",             (PyCFunction)Connection_setdecoding,     METH_VARARGS|METH_KEYWORDS, setdecoding_doc },
     { "setencoding",             (PyCFunction)Connection_setencoding,     METH_VARARGS|METH_KEYWORDS, 0 },
     { "set_attr",                Connection_set_attr,        METH_VARARGS, set_attr_doc   },
     { "__enter__",               Connection_enter,           METH_NOARGS,  enter_doc      },
     { "__exit__",                Connection_exit,            METH_VARARGS, exit_doc       },
+    { "bcp_init",                (PyCFunction)Connection_bcp_init,      METH_VARARGS|METH_KEYWORDS, bcp_init_doc },
+    { "bcp_bind_columns",        (PyCFunction)Connection_bcp_bind_columns, METH_VARARGS|METH_KEYWORDS, bcp_bind_columns_doc },
+    { "bcp_setrow",              Connection_bcp_setrow,                 METH_VARARGS, bcp_setrow_doc    },
+    { "bcp_sendrow",             Connection_bcp_sendrow,                METH_NOARGS,  bcp_sendrow_doc   },
+    { "bcp_batch",               Connection_bcp_batch,                  METH_VARARGS, bcp_batch_doc     },
+    { "bcp_done",                Connection_bcp_done,                   METH_NOARGS,  bcp_done_doc      },
+
 
     { 0, 0, 0, 0 }
 };
