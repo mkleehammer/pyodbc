@@ -1075,3 +1075,69 @@ def test_nextset_closed_cursor(cursor: pyodbc.Cursor):
     cursor.close()
     with pytest.raises(pyodbc.ProgrammingError, match="closed cursor"):
         cursor.nextset()
+
+
+def test_exec_direct_flag(cursor: pyodbc.Cursor):
+    "exec_direct defaults to True on Connection and Cursor and can be toggled"
+    cnxn = cursor.connection
+    assert cnxn.exec_direct is True
+    assert cursor.exec_direct is True
+    with pytest.raises(TypeError):
+        cursor.exec_direct = "yes"  # type: ignore[assignment]
+
+    cnxn.exec_direct = False
+    try:
+        cur2 = cnxn.cursor()
+        assert cur2.exec_direct is False
+        cur2.close()
+    finally:
+        cnxn.exec_direct = True
+
+
+def test_exec_direct_params(cursor: pyodbc.Cursor):
+    "Parameterized execute() binds each type and an untyped None, and checks the arity"
+    cursor.execute("create table t1(id int, s varchar(20), b blob)")
+    sql = "insert into t1 values (?, ?, ?)"
+    cursor.execute(sql, 1, "abc", b"\x01\x02")
+    cursor.execute(sql, 2, None, None)
+    rows = cursor.execute("select id, s, b from t1 order by id").fetchall()
+    assert [tuple(r) for r in rows] == [(1, "abc", b"\x01\x02"), (2, None, None)]
+
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ? + ?", 1)
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ?", 1, 2)
+
+
+def test_exec_direct_after_prepared_statement(cursor: pyodbc.Cursor):
+    "A cursor whose statement is prepared can run other SQL through SQLExecDirect and back"
+    cursor.execute("create table t1(id int, s varchar(20))")
+    insert = "insert into t1 values (?, ?)"
+    cursor.execute(insert, 1, "a")
+    cursor.exec_direct = False
+    cursor.execute(insert, 2, "b")  # prepared
+    cursor.exec_direct = True
+    assert cursor.execute("select count(*) from t1 where id > ?", 0).fetchval() == 2
+    cursor.execute(insert, 3, None)
+    assert cursor.execute("select count(*) from t1 where s is null").fetchval() == 1
+
+
+@pytest.mark.parametrize("exec_direct, sql, values, bad_index", [
+    (True, "select ?", [1], 0),
+    (False, "select ?", [1], 0),
+    # The untyped None makes a driver with SQLDescribeParam prepare the statement before the
+    # second parameter is read.
+    (True, "select ?, ?", [None, 1], 1),
+])
+def test_exec_direct_parameter_read_error(cursor: pyodbc.Cursor, exec_direct, sql, values,
+                                          bad_index):
+    "An exception raised while reading a parameter is raised by execute()"
+    class Params(list):
+        def __getitem__(self, index):
+            if index == bad_index:
+                raise KeyError("boom")
+            return super().__getitem__(index)
+
+    cursor.exec_direct = exec_direct
+    with pytest.raises(KeyError):
+        cursor.execute(sql, Params(values))

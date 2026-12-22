@@ -533,3 +533,48 @@ def test_handles(cursor: pyodbc.Cursor):
     conn.close()
     assert not isinstance(conn.hdbc, ctypes.c_void_p)
     assert conn.hdbc is None
+
+
+def test_exec_direct_flag(cursor: pyodbc.Cursor):
+    "exec_direct defaults to True on Connection and Cursor and can be toggled"
+    cnxn = cursor.connection
+    assert cnxn.exec_direct is True
+    assert cursor.exec_direct is True
+    with pytest.raises(TypeError):
+        cursor.exec_direct = "yes"  # type: ignore[assignment]
+
+    cnxn.exec_direct = False
+    try:
+        cur2 = cnxn.cursor()
+        assert cur2.exec_direct is False
+        cur2.close()
+    finally:
+        cnxn.exec_direct = True
+
+
+def test_exec_direct_params(cursor: pyodbc.Cursor):
+    "Parameterized execute() binds each type and an untyped None, and checks the arity"
+    cursor.execute("create table t1(id int, s varchar(20), b varbinary(20), d decimal(10, 2))")
+    sql = "insert into t1 values (?, ?, ?, ?)"
+    cursor.execute(sql, 1, "abc", b"\x01\x02", Decimal("12.34"))
+    cursor.execute(sql, 2, None, None, None)
+    rows = cursor.execute("select id, s, b, d from t1 order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        (1, "abc", b"\x01\x02", Decimal("12.34")),
+        (2, None, None, None),
+    ]
+
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ? + ?", 1)
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ?", 1, 2)
+
+
+def test_exec_direct_backslash_escape(cursor: pyodbc.Cursor):
+    "A backslash-escaped quote makes execute() fall back to SQLPrepare, which still runs"
+    sql = r"select 'it\'s ?', ?"
+    row = cursor.execute(sql, 5).fetchone()
+    assert row[0] == "it's ?"
+    assert int(row[1]) == 5
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute(sql, 5, 6)

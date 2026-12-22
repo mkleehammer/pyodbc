@@ -1895,6 +1895,8 @@ void FreeParameterData(Cursor* cur)
 
         FreeInfos(cur->paramInfos, cur->paramcount);
         cur->paramInfos = 0;
+        if (!cur->pPreparedSQL)
+            cur->paramcount = 0;
     }
 }
 
@@ -1976,8 +1978,196 @@ bool Prepare(Cursor* cur, PyObject* pSql)
     return true;
 }
 
-bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool skip_first)
+static Py_ssize_t CountParameterMarkers(PyObject* pSql)
 {
+    // Counts the ? markers outside quotes, brackets and comments, so execute() can raise the
+    // usual "parameter markers" error instead of passing a mismatch to SQLExecDirect.  Returns
+    // -1 where dialects disagree about where a literal ends (a backslash inside quotes is an
+    // escape in MySQL but not in SQL Server, $ starts a PostgreSQL dollar-quoted string, and
+    // brackets are PostgreSQL arrays), so the caller falls back to SQLPrepare and lets the driver
+    // count.
+    Py_ssize_t len = PyUnicode_GET_LENGTH(pSql);
+    Py_ssize_t count = 0;
+    Py_ssize_t i = 0;
+
+    while (i < len)
+    {
+        Py_UCS4 ch = PyUnicode_ReadChar(pSql, i);
+        if (ch == '?')
+        {
+            count++;
+            i++;
+        }
+        else if (ch == '$')
+        {
+            return -1;
+        }
+        else if (ch == '\'' || ch == '"' || ch == '`')
+        {
+            Py_UCS4 quote = ch;
+            i++;
+            while (i < len)
+            {
+                Py_UCS4 c = PyUnicode_ReadChar(pSql, i);
+                i++;
+                if (c == '\\')
+                    return -1;
+                if (c == quote)
+                {
+                    if (i < len && PyUnicode_ReadChar(pSql, i) == quote)
+                        i++;
+                    else
+                        break;
+                }
+            }
+        }
+        else if (ch == '[')
+        {
+            // A bracketed identifier in SQL Server and SQLite, but an array constructor or
+            // subscript in PostgreSQL, which can hold markers and literals.
+            i++;
+            while (i < len)
+            {
+                Py_UCS4 c = PyUnicode_ReadChar(pSql, i);
+                i++;
+                if (c == '?' || c == '\'' || c == '"' || c == '\\')
+                    return -1;
+                if (c == ']')
+                {
+                    if (i < len && PyUnicode_ReadChar(pSql, i) == ']')
+                        i++;
+                    else
+                        break;
+                }
+            }
+        }
+        else if (ch == '-' && i + 1 < len && PyUnicode_ReadChar(pSql, i + 1) == '-')
+        {
+            i += 2;
+            while (i < len)
+            {
+                Py_UCS4 c = PyUnicode_ReadChar(pSql, i);
+                i++;
+                if (c == '\n' || c == '\r')
+                    break;
+            }
+        }
+        else if (ch == '/' && i + 1 < len && PyUnicode_ReadChar(pSql, i + 1) == '*')
+        {
+            i += 2;
+            while (i < len)
+            {
+                Py_UCS4 c = PyUnicode_ReadChar(pSql, i);
+                if (c == '*' && i + 1 < len && PyUnicode_ReadChar(pSql, i + 1) == '/')
+                {
+                    i += 2;
+                    break;
+                }
+                i++;
+            }
+        }
+        else
+        {
+            i++;
+        }
+    }
+
+    return count;
+}
+
+static bool HasExplicitInputType(Cursor* cur, Py_ssize_t index, bool* out_is_tvp)
+{
+    *out_is_tvp = false;
+    if (cur->inputsizes == 0)
+        return false;
+
+    Py_ssize_t count = PySequence_Length(cur->inputsizes);
+    if (count < 0)
+    {
+        PyErr_Clear();
+        return false;
+    }
+    if (index >= count)
+        return false;
+
+    Object desc(PySequence_GetItem(cur->inputsizes, index));
+    if (!desc)
+    {
+        PyErr_Clear();
+        return false;
+    }
+
+    if (!PySequence_Check(desc.Get()) || PyUnicode_Check(desc.Get()) || PyBytes_Check(desc.Get()))
+        return false;
+
+    if (PySequence_Length(desc.Get()) <= 0)
+    {
+        PyErr_Clear();
+        return false;
+    }
+
+    Object first(PySequence_GetItem(desc.Get(), 0));
+    if (!first)
+    {
+        PyErr_Clear();
+        return false;
+    }
+
+    if (!PyLong_Check(first.Get()))
+        return false;
+
+    long sql_type = PyLong_AsLong(first.Get());
+    if (PyErr_Occurred())
+    {
+        PyErr_Clear();
+        return false;
+    }
+
+    if (sql_type == SQL_SS_TABLE)
+        *out_is_tvp = true;
+    return true;
+}
+
+static bool CanUseExecDirect(Cursor* cur, PyObject* pSql, PyObject* original_params,
+                             int params_offset, Py_ssize_t cParams)
+{
+    if (!cur->exec_direct || cParams <= 0 || cParams > USHRT_MAX)
+        return false;
+
+    if (cur->pPreparedSQL != 0 && pSql == cur->pPreparedSQL)
+        return false;
+
+    if (CountParameterMarkers(pSql) != cParams)
+        return false;
+
+    for (Py_ssize_t i = 0; i < cParams; i++)
+    {
+        bool is_tvp = false;
+        bool has_input_type = HasExplicitInputType(cur, i, &is_tvp);
+        if (is_tvp)
+            return false;
+
+        Object param(PySequence_GetItem(original_params, i + params_offset));
+        if (!param)
+            return false;
+
+        PyObject* p = param.Get();
+        if (p == Py_None && GetConnection(cur)->supports_describeparam && !has_input_type)
+            return false;
+
+        if (!PyUnicode_Check(p) && !PyBytes_Check(p) && !PyByteArray_Check(p) && PySequence_Check(p))
+            return false;
+    }
+
+    return true;
+}
+
+bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool skip_first,
+                    bool allow_exec_direct, bool* out_used_direct)
+{
+    if (out_used_direct)
+        *out_used_direct = false;
+
     //
     // Normalize the parameter variables.
     //
@@ -1987,6 +2177,55 @@ bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool
 
     int        params_offset = skip_first ? 1 : 0;
     Py_ssize_t cParams       = original_params == 0 ? 0 : PySequence_Length(original_params) - params_offset;
+
+    if (cur->paramInfos)
+        FreeParameterData(cur);
+
+    if (allow_exec_direct && CanUseExecDirect(cur, pSql, original_params, params_offset, cParams))
+    {
+        FreeParameterInfo(cur);
+
+        cur->paramInfos = (ParamInfo*)PyMem_Malloc(sizeof(ParamInfo) * (size_t)cParams);
+        if (cur->paramInfos == 0)
+        {
+            PyErr_NoMemory();
+            return false;
+        }
+        memset(cur->paramInfos, 0, sizeof(ParamInfo) * (size_t)cParams);
+        cur->paramcount = (int)cParams;
+
+        for (Py_ssize_t i = 0; i < cParams; i++)
+        {
+            Object param(PySequence_GetItem(original_params, i + params_offset));
+            if (!param || !GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
+            {
+                FreeInfos(cur->paramInfos, cParams);
+                cur->paramInfos = 0;
+                cur->paramcount = 0;
+                return false;
+            }
+
+            if (!cur->paramInfos[i].pObject)
+                cur->paramInfos[i].pObject = param.Detach();
+        }
+
+        for (Py_ssize_t i = 0; i < cParams; i++)
+        {
+            if (!BindParameter(cur, i, cur->paramInfos[i]))
+            {
+                FreeParameterData(cur);
+                return false;
+            }
+        }
+
+        if (out_used_direct)
+            *out_used_direct = true;
+        return true;
+    }
+
+    // CanUseExecDirect returns false when reading a parameter raised.
+    if (PyErr_Occurred())
+        return false;
 
     if (!Prepare(cur, pSql))
         return false;
@@ -2012,7 +2251,7 @@ bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool
     for (Py_ssize_t i = 0; i < cParams; i++)
     {
         Object param(PySequence_GetItem(original_params, i + params_offset));
-        if (!GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
+        if (!param || !GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
         {
             FreeInfos(cur->paramInfos, cParams);
             cur->paramInfos = 0;
@@ -2455,7 +2694,7 @@ static bool GetParamType(Cursor* cur, Py_ssize_t index, SQLSMALLINT& type)
     // If the database doesn't support SQLDescribeParam, we return SQL_VARCHAR since it converts to most other types.
     // However, it will not usually work if the target column is a binary column.
 
-    if (!GetConnection(cur)->supports_describeparam || cur->paramcount == 0)
+    if (!GetConnection(cur)->supports_describeparam || !cur->pPreparedSQL || cur->paramcount == 0)
     {
         type = SQL_VARCHAR;
         return true;

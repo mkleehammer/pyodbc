@@ -1023,3 +1023,56 @@ def test_fetch_decimal_as_string_round_trip(cursor: pyodbc.Cursor):
     with pytest.warns(FutureWarning):
         cnxn.fetch_decimal_as_string = True
     assert cnxn.decimal_mode == 'locale'
+
+
+def test_exec_direct_flag(cursor: pyodbc.Cursor):
+    "exec_direct defaults to True on Connection and Cursor and can be toggled"
+    cnxn = cursor.connection
+    assert cnxn.exec_direct is True
+    assert cursor.exec_direct is True
+    with pytest.raises(TypeError):
+        cursor.exec_direct = "yes"  # type: ignore[assignment]
+
+    cnxn.exec_direct = False
+    try:
+        cur2 = cnxn.cursor()
+        assert cur2.exec_direct is False
+        cur2.close()
+    finally:
+        cnxn.exec_direct = True
+
+
+def test_exec_direct_params(cursor: pyodbc.Cursor):
+    "Parameterized execute() binds each type and an untyped None, and checks the arity"
+    cursor.execute("create table t1(id int, s varchar(20), b bytea, d numeric(10, 2))")
+    sql = "insert into t1 values (?, ?, ?, ?)"
+    cursor.execute(sql, 1, "abc", b"\x01\x02", Decimal("12.34"))
+    cursor.execute(sql, 2, None, None, None)
+    rows = cursor.execute("select id, s, b, d from t1 order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        (1, "abc", b"\x01\x02", Decimal("12.34")),
+        (2, None, None, None),
+    ]
+
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ? + ?", 1)
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ?", 1, 2)
+
+
+def test_exec_direct_untyped_select_parameter(cursor: pyodbc.Cursor):
+    "psqlODBC returns an untyped select-list parameter as text only when it is prepared"
+    assert cursor.execute("select ?", 42).fetchval() == 42
+    # With SQLPrepare, psqlODBC 17.00 describes the parameter as text.
+    # Other driver versions or settings may describe it differently.
+    cursor.exec_direct = False
+    assert cursor.execute("select ?", 42).fetchval() == '42'
+
+
+@pytest.mark.parametrize("sql, expected", [
+    ("select ARRAY[?, ?]", '{5,6}'),  # markers inside brackets
+    ("select $$a?b$$ || ? || ?", 'a?b56'),  # a dollar-quoted string
+])
+def test_exec_direct_marker_count_fallback(cursor: pyodbc.Cursor, sql, expected):
+    "SQL whose markers the counter cannot find falls back to SQLPrepare and still runs"
+    assert cursor.execute(sql, 5, 6).fetchval() == expected

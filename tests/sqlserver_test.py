@@ -2510,3 +2510,177 @@ def test_decimal_binary_and_text_identical(cursor: pyodbc.Cursor, precision, sca
         results[mode] = [row[0] for row in cursor.execute(sql)]
     assert [d.as_tuple() for d in results['binary']] == [d.as_tuple() for d in results['text']]
     assert results['text'] == [Decimal(s) for s in values]
+
+
+def test_exec_direct_flag(cursor: pyodbc.Cursor):
+    "exec_direct defaults to True on Connection and Cursor and can be toggled"
+    cnxn = cursor.connection
+    assert cnxn.exec_direct is True
+    assert cursor.exec_direct is True
+
+    with pytest.raises(TypeError):
+        cnxn.exec_direct = "yes"  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        cursor.exec_direct = "yes"  # type: ignore[assignment]
+    with pytest.raises(TypeError):
+        del cnxn.exec_direct
+    with pytest.raises(TypeError):
+        del cursor.exec_direct
+
+    cnxn.exec_direct = False
+    try:
+        cur2 = cnxn.cursor()
+        assert cur2.exec_direct is False
+        assert cursor.exec_direct is True
+        cur2.exec_direct = True
+        assert cur2.exec_direct is True
+        cur2.close()
+    finally:
+        cnxn.exec_direct = True
+
+
+def test_exec_direct_params_and_fallbacks(cursor: pyodbc.Cursor):
+    "Parameterized execute() works across types, DAE, NULL fallbacks, and arity errors"
+    cursor.execute(
+        "create table t1(id int, s nvarchar(max), b varbinary(max), d decimal(10, 2))"
+    )
+    assert cursor.exec_direct is True
+    cnxn = cursor.connection
+    sql = "insert into t1 values (?, ?, ?, ?)"
+
+    # Each case runs on a new cursor: a cursor re-executing the SQL object it prepared last
+    # keeps using the prepared statement, which would hide the SQLExecDirect path.
+    def run(*params):
+        c = cnxn.cursor()
+        try:
+            c.execute(sql, *params)
+        finally:
+            c.close()
+
+    run(1, "こんにちは", b"\x01\x02", Decimal("12.34"))
+    # Untyped None in varbinary(max) falls back to SQLPrepare + SQLDescribeParam
+    if IS_FREETDS and DRIVER_VERSION < (1, 5, 16):
+        # Without SQLDescribeParam the None is bound as SQL_VARCHAR, which SQL Server rejects
+        # for a varbinary column (https://github.com/FreeTDS/freetds/issues/104).
+        c = cnxn.cursor()
+        c.setinputsizes([None, None, (pyodbc.SQL_VARBINARY, 0, 0)])
+        c.execute(sql, 2, None, None, None)
+        c.close()
+    else:
+        run(2, None, None, None)
+
+    # Explicitly typed None via setinputsizes stays on the SQLExecDirect path
+    c = cnxn.cursor()
+    c.setinputsizes([None, (pyodbc.SQL_WVARCHAR, 50, 0),
+                     (pyodbc.SQL_VARBINARY, 0, 0), (pyodbc.SQL_DECIMAL, 10, 2)])
+    c.execute(sql, 3, None, None, None)
+    c.close()
+
+    # Data-at-execution (DAE) on SQLExecDirect path
+    saved_maxwrite = cnxn.maxwrite
+    cnxn.maxwrite = 300
+    try:
+        run(4, "あ" * 400, b"z" * 400, Decimal("56.78"))
+    finally:
+        cnxn.maxwrite = saved_maxwrite
+
+    rows = cursor.execute("select id, s, b, d from t1 order by id").fetchall()
+    assert [tuple(r) for r in rows] == [
+        (1, "こんにちは", b"\x01\x02", Decimal("12.34")),
+        (2, None, None, None),
+        (3, None, None, None),
+        (4, "あ" * 400, b"z" * 400, Decimal("56.78")),
+    ]
+
+    # Too few and too many parameters still raise ProgrammingError
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ? + ?", 1)
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select ?", 1, 2)
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute("select 1", 1)
+
+
+@pytest.mark.parametrize("exec_direct, sql, values, bad_index", [
+    (True, "select ?", [1], 0),
+    (False, "select ?", [1], 0),
+    # The untyped None makes a driver with SQLDescribeParam prepare the statement before the
+    # second parameter is read.
+    (True, "select ?, ?", [None, 1], 1),
+])
+def test_exec_direct_parameter_read_error(cursor: pyodbc.Cursor, exec_direct, sql, values,
+                                          bad_index):
+    "An exception raised while reading a parameter is raised by execute()"
+    class Params(list):
+        def __getitem__(self, index):
+            if index == bad_index:
+                raise KeyError("boom")
+            return super().__getitem__(index)
+
+    cursor.exec_direct = exec_direct
+    with pytest.raises(KeyError):
+        cursor.execute(sql, Params(values))
+
+
+def test_exec_direct_after_prepared_statement(cursor: pyodbc.Cursor):
+    "A cursor whose statement is prepared can run other SQL through SQLExecDirect and back"
+    cursor.execute("create table t1(id int, s varchar(20))")
+    insert = "insert into t1 values (?, ?)"
+    cursor.execute(insert, 1, None)  # untyped None: prepared
+    cursor.execute(insert, 2, "b")   # same SQL object: SQLExecute without a new SQLPrepare
+    assert cursor.execute("select count(*) from t1 where id > ?", 0).fetchval() == 2
+    cursor.execute(insert, 3, None)  # prepared again after SQLExecDirect
+    nulls = "select count(*) from t1 where s is null and id > ?"
+    assert cursor.execute(nulls, 0).fetchval() == 2
+    assert cursor.execute("select ?", 7).fetchval() == 7
+
+
+@pytest.mark.parametrize("sql", [
+    r"select ? where 'C:\' = 'C:\'",  # a backslash inside a literal
+    "declare @d money = $1; select ?",  # a $ outside a literal
+    "select ? where 1 in (select 1 as [?])",  # a ? inside brackets
+])
+def test_exec_direct_marker_count_fallback(cursor: pyodbc.Cursor, sql):
+    "SQL the marker counter cannot delimit for every dialect falls back and still runs"
+    assert cursor.execute(sql, 5).fetchval() == 5
+    with pytest.raises(pyodbc.ProgrammingError):
+        cursor.execute(sql, 5, 6)
+
+
+@pytest.mark.skipif(not IS_MSODBCSQL, reason="TDS packet count check is for MS ODBC driver")
+def test_exec_direct_single_roundtrip(cursor: pyodbc.Cursor):
+    "Parameterized execute() + close() sends 1 TDS request (sp_executesql), not 2"
+    cursor.execute("create table t1(id int primary key, name nvarchar(50))")
+    cursor.execute("insert into t1 values (1, N'alice')")
+    cursor.commit()
+
+    cnxn = cursor.connection
+
+    def get_num_reads() -> int:
+        return int(cursor.execute(
+            "select num_reads from sys.dm_exec_connections where session_id = @@SPID"
+        ).fetchval())
+
+    try:
+        start = get_num_reads()
+    except pyodbc.ProgrammingError:
+        pytest.skip("VIEW SERVER STATE permission required for sys.dm_exec_connections")
+
+    n = 25
+    for _ in range(n):
+        c = cnxn.cursor()
+        assert c.exec_direct is True
+        assert c.execute("select name from t1 where id = ?", 1).fetchval() == "alice"
+        c.close()
+    after_direct = get_num_reads()
+    direct_reads = after_direct - start  # n queries + 1 get_num_reads query
+
+    for _ in range(n):
+        c = cnxn.cursor()
+        c.exec_direct = False
+        assert c.execute("select name from t1 where id = ?", 1).fetchval() == "alice"
+        c.close()
+    prep_reads = get_num_reads() - after_direct  # 2*n (sp_prepexec + sp_unprepare) + 1
+
+    assert direct_reads <= n + 2
+    assert prep_reads >= 2 * n

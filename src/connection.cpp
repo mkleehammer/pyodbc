@@ -360,6 +360,7 @@ PyObject* Connection_New(PyObject* pConnectString, bool fAutoCommit, long timeou
     cnxn->map_sqltype_to_converter = 0;
     cnxn->readvar_initsize = 4096;
     cnxn->compat_diagrec_byte_length = false;
+    cnxn->exec_direct = true;
     cnxn->handle_lock = PyThread_allocate_lock();
 
     cnxn->attrs_before = attrs_before_o.Detach();
@@ -1315,6 +1316,41 @@ static int Connection_setcompat_diagrec_byte_length(PyObject* self, PyObject* va
     return 0;
 }
 
+static PyObject* Connection_getexec_direct(PyObject* self, void* closure)
+{
+    UNUSED(closure);
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn)
+        return 0;
+
+    return PyBool_FromLong(cnxn->exec_direct);
+}
+
+static int Connection_setexec_direct(PyObject* self, PyObject* value, void* closure)
+{
+    UNUSED(closure);
+
+    Connection* cnxn = Connection_Validate(self);
+    if (!cnxn)
+        return -1;
+
+    if (value == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Cannot delete the exec_direct attribute.");
+        return -1;
+    }
+
+    if (!PyBool_Check(value))
+    {
+        PyErr_SetString(PyExc_TypeError, "exec_direct must be a bool");
+        return -1;
+    }
+
+    cnxn->exec_direct = (value == Py_True);
+    return 0;
+}
+
 static bool _remove_converter(PyObject* self, SQLSMALLINT sqltype)
 {
     Connection* cnxn = (Connection*)self;
@@ -1739,6 +1775,8 @@ static PyGetSetDef Connection_getseters[] = {
       "selects 'locale' and False selects 'binary'.", 0 },
     { "compat_diagrec_byte_length", Connection_getcompat_diagrec_byte_length, Connection_setcompat_diagrec_byte_length,
       "If True, the driver reports byte length instead of character length in SQLGetDiagRecW().", 0 },
+    { "exec_direct", Connection_getexec_direct, Connection_setexec_direct,
+      "If True, parameterized Cursor.execute() uses SQLExecDirect instead of SQLPrepare+SQLExecute when possible.", 0 },
     { 0 }
 };
 
