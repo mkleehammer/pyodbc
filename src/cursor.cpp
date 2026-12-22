@@ -806,10 +806,43 @@ static PyObject* CancelDataAtExec(Cursor* cur, PyObject* result)
     Py_BEGIN_ALLOW_THREADS
     SQLCancel(cur->hstmt);
     Py_END_ALLOW_THREADS
+    FreeParameterData(cur);
     return result;
 }
 
-static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first)
+static bool ExecDirect(Cursor* cur, PyObject* pSql, SQLRETURN& ret, const char*& szLastFunction)
+{
+    const TextEnc* penc = &cur->cnxn->unicode_enc;
+
+    Object query(penc->Encode(pSql));
+    if (!query)
+        return false;
+
+    bool isWide = (penc->ctype == SQL_C_WCHAR);
+
+    const char* pch = PyBytes_AS_STRING(query.Get());
+    Py_ssize_t  len = PyBytes_GET_SIZE(query.Get()) / (isWide ? (Py_ssize_t)sizeof(uint16_t) : 1);
+    if (len > INT_MAX)
+    {
+        PyErr_SetString(PyExc_ValueError, "SQL statement is too long");
+        return false;
+    }
+    SQLINTEGER cch = (SQLINTEGER)len;
+
+    szLastFunction = isWide ? "SQLExecDirectW" : "SQLExecDirect";
+
+    Py_BEGIN_ALLOW_THREADS
+    if (isWide)
+        ret = SQLExecDirectW(cur->hstmt, (SQLWCHAR*)pch, cch);
+    else
+        ret = SQLExecDirect(cur->hstmt, (SQLCHAR*)pch, cch);
+    Py_END_ALLOW_THREADS
+
+    return true;
+}
+
+static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first,
+                         bool allow_exec_direct = false)
 {
     // Internal function to execute SQL, called by .execute and .executemany.
     //
@@ -845,17 +878,25 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
 
     if (cParams > 0)
     {
-        // There are parameters, so we'll need to prepare the SQL statement and bind the parameters.  (We need to
-        // prepare the statement because we can't bind a NULL (None) object without knowing the target datatype.  There
-        // is no one data type that always maps to the others (no, not even varchar)).
-
-        if (!PrepareAndBind(cur, pSql, params, skip_first))
+        bool used_direct = false;
+        if (!PrepareAndBind(cur, pSql, params, skip_first, allow_exec_direct, &used_direct))
             return 0;
 
-        szLastFunction = "SQLExecute";
-        Py_BEGIN_ALLOW_THREADS
-        ret = SQLExecute(cur->hstmt);
-        Py_END_ALLOW_THREADS
+        if (used_direct)
+        {
+            if (!ExecDirect(cur, pSql, ret, szLastFunction))
+            {
+                FreeParameterData(cur);
+                return 0;
+            }
+        }
+        else
+        {
+            szLastFunction = "SQLExecute";
+            Py_BEGIN_ALLOW_THREADS
+            ret = SQLExecute(cur->hstmt);
+            Py_END_ALLOW_THREADS
+        }
     }
     else
     {
@@ -865,32 +906,8 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
         Py_XDECREF(cur->pPreparedSQL);
         cur->pPreparedSQL = 0;
 
-        szLastFunction = "SQLExecDirect";
-
-        const TextEnc* penc = 0;
-        penc = &cur->cnxn->unicode_enc;
-
-        Object query(penc->Encode(pSql));
-        if (!query)
+        if (!ExecDirect(cur, pSql, ret, szLastFunction))
             return 0;
-
-        bool isWide = (penc->ctype == SQL_C_WCHAR);
-
-        const char* pch = PyBytes_AS_STRING(query.Get());
-        Py_ssize_t  len = PyBytes_GET_SIZE(query.Get()) / (isWide ? sizeof(uint16_t) : 1);
-        if (len > INT_MAX)
-        {
-            PyErr_SetString(PyExc_ValueError, "SQL statement is too long");
-            return 0;
-        }
-        SQLINTEGER  cch = (SQLINTEGER)len;
-
-        Py_BEGIN_ALLOW_THREADS
-        if (isWide)
-            ret = SQLExecDirectW(cur->hstmt, (SQLWCHAR*)pch, cch);
-        else
-            ret = SQLExecDirect(cur->hstmt, (SQLCHAR*)pch, cch);
-        Py_END_ALLOW_THREADS
     }
 
     if (cur->cnxn->hdbc == SQL_NULL_HANDLE)
@@ -905,7 +922,7 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
     {
         // We could try dropping through the while and if below, but if there is an error, we need to raise it before
         // FreeParameterData calls more ODBC functions.
-        RaiseErrorFromHandle(cur->cnxn, "SQLExecDirectW", cur->cnxn->hdbc, cur->hstmt);
+        RaiseErrorFromHandle(cur->cnxn, szLastFunction, cur->cnxn->hdbc, cur->hstmt);
         FreeParameterData(cur);
         return 0;
     }
@@ -932,7 +949,12 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
         Py_END_ALLOW_THREADS
 
         if (ret != SQL_NEED_DATA && ret != SQL_NO_DATA && !SQL_SUCCEEDED(ret))
-            return RaiseErrorFromHandle(cur->cnxn, "SQLParamData", cur->cnxn->hdbc, cur->hstmt);
+        {
+            // Raise before FreeParameterData calls more ODBC functions and clears the diagnostics.
+            RaiseErrorFromHandle(cur->cnxn, "SQLParamData", cur->cnxn->hdbc, cur->hstmt);
+            FreeParameterData(cur);
+            return 0;
+        }
 
         TRACE("SQLParamData() --> %d\n", ret);
 
@@ -1208,7 +1230,7 @@ PyObject* Cursor_execute(PyObject* self, PyObject* args)
 
     // Execute.
 
-    return execute(cursor, pSql, params, skip_first);
+    return execute(cursor, pSql, params, skip_first, true);
 }
 
 
@@ -2718,6 +2740,9 @@ static char messages_doc[] =
     "current result set.";
 
 static char rowsasdicts_doc[] = "If True, rows are returned as dicts instead of Row objects.";
+static char execdirect_doc[] =
+    "If True, parameterized execute() binds parameters and calls SQLExecDirect instead of\n"
+    "SQLPrepare and SQLExecute when SQLDescribeParam is not needed.";
 
 static PyMemberDef Cursor_members[] =
 {
@@ -2728,6 +2753,7 @@ static PyMemberDef Cursor_members[] =
     {"fast_executemany",T_BOOL,  offsetof(Cursor, fastexecmany),    0,        fastexecmany_doc },
     {"messages",    T_OBJECT_EX, offsetof(Cursor, messages),        READONLY, messages_doc },
     {"rows_as_dicts", T_BOOL,    offsetof(Cursor, rows_as_dicts),   0,        rowsasdicts_doc },
+    {"exec_direct", T_BOOL,      offsetof(Cursor, exec_direct),     0,        execdirect_doc },
     { 0 }
 };
 
@@ -3032,6 +3058,7 @@ Cursor_New(Connection* cnxn)
         cur->map_name_to_index = 0;
         cur->fastexecmany      = 0;
         cur->rows_as_dicts     = 0;
+        cur->exec_direct       = cnxn->exec_direct ? 1 : 0;
         cur->messages          = Py_None;
 
         Py_INCREF(cnxn);

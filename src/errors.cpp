@@ -19,6 +19,7 @@ struct SqlStateMapping
 static const struct SqlStateMapping sql_state_mapping[] =
 {
     { "01002", 5, &OperationalError },
+    { "07002", 5, &ProgrammingError },
     { "08001", 5, &OperationalError },
     { "08003", 5, &OperationalError },
     { "08004", 5, &OperationalError },

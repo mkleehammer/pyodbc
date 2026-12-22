@@ -157,6 +157,9 @@ struct Cursor
     // If true, return rows as dicts instead of Row objects.
     char rows_as_dicts;
 
+    // If true, parameterized execute() binds parameters and calls SQLExecDirect when possible.
+    char exec_direct;
+
     // An array of ColumnInfos, allocated via malloc.  This will be zero when closed or when there are no query
     // results.
     ColumnInfo* colinfos;

@@ -419,6 +419,16 @@ class Connection:
         ...
 
     @property
+    def exec_direct(self) -> bool:
+        """If True (the default), parameterized Cursor.execute() calls use SQLExecDirect
+        instead of SQLPrepare and SQLExecute whenever SQLDescribeParam is not needed."""
+        ...
+
+    @exec_direct.setter
+    def exec_direct(self, value: bool) -> None:
+        ...
+
+    @property
     def maxwrite(self) -> int:
         """The maximum bytes to write before using SQLPutData, default is zero for no maximum."""
         ...
@@ -645,6 +655,16 @@ class Cursor:
 
     @rows_as_dicts.setter
     def rows_as_dicts(self, value: bool) -> None:
+        ...
+
+    @property
+    def exec_direct(self) -> bool:
+        """If True (inherited from Connection.exec_direct), parameterized execute() calls
+        use SQLExecDirect instead of SQLPrepare and SQLExecute when possible."""
+        ...
+
+    @exec_direct.setter
+    def exec_direct(self, value: bool) -> None:
         ...
 
     @property

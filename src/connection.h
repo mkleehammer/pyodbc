@@ -116,6 +116,10 @@ struct Connection
     // by ODBC. See https://github.com/mkleehammer/pyodbc/issues/489.
     bool compat_diagrec_byte_length;
 
+    // If true (default), parameterized Cursor.execute() binds parameters and calls
+    // SQLExecDirect instead of SQLPrepare + SQLExecute when SQLDescribeParam is not needed.
+    bool exec_direct;
+
     PyObject* map_sqltype_to_converter;
     // If converters are defined, this will be a dictionary mapping from the SQLTYPE cast to an
     // int (because types can be negative) to the converter function.
