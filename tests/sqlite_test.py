@@ -777,6 +777,48 @@ def test_row_compare_replaces_value():
     assert events == ["eq", "eq", "del"]
 
 
+def test_row_assign_releases_old_value_last():
+    "Assigning a Row column stores the new value before the old one is released"
+    seen = []
+
+    class Trigger:
+        def __del__(self):
+            seen.append(row[0])
+
+    row = pyodbc.Row(("a",), {"a": 0}, (Trigger(),))
+    row[0] = "new"
+    # Without the fix the tuple being deallocated is still in the row, and __del__ gets a
+    # reference to it that outlives it.
+    assert seen == ["new"]
+
+
+def test_clear_output_converters_unlinks_first(cnxn: pyodbc.Connection):
+    "Clearing the output converters unlinks them before the converters are released"
+    seen = []
+
+    class Trigger:
+        def __del__(self):
+            seen.append(cnxn.get_output_converter(pyodbc.SQL_VARCHAR))
+
+    cnxn.add_output_converter(pyodbc.SQL_VARCHAR, (Trigger(),))
+    cnxn.clear_output_converters()
+    assert seen == [None]
+
+
+def test_close_unlinks_output_converters_first(connection_string: str):
+    "Closing a connection unlinks the output converters before releasing them"
+    seen = []
+    cnxn = pyodbc.connect(connection_string)
+
+    class Trigger:
+        def __del__(self):
+            seen.append(cnxn.get_output_converter(pyodbc.SQL_VARCHAR))
+
+    cnxn.add_output_converter(pyodbc.SQL_VARCHAR, (Trigger(),))
+    cnxn.close()
+    assert seen == [None]
+
+
 def _test_context_manager(connection_string):
     # TODO: This is failing, but it may be due to the design of sqlite.  I've disabled it
     # for now until I can research it some more.

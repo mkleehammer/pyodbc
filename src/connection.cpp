@@ -520,8 +520,9 @@ static PyObject* Connection_conv_clear(PyObject* self, PyObject* args)
 {
     UNUSED(args);
     Connection* cnxn = (Connection*)self;
-    Py_XDECREF(cnxn->map_sqltype_to_converter);
-    cnxn->map_sqltype_to_converter = 0;
+    // Unlink the map before releasing it.  Releasing it runs the converters' destructors, and
+    // those can read or edit the connection's converters.
+    Py_CLEAR(cnxn->map_sqltype_to_converter);
     Py_RETURN_NONE;
 }
 
@@ -573,11 +574,10 @@ static int Connection_clear(PyObject* self)
     PyMem_Free((void*)cnxn->unicode_enc.name);
     cnxn->unicode_enc.name = 0;
 
-    Py_XDECREF(cnxn->attrs_before);
-    cnxn->attrs_before = 0;
-
-    Py_XDECREF(cnxn->map_sqltype_to_converter);
-    cnxn->map_sqltype_to_converter = 0;
+    // These hold objects supplied by the caller, whose destructors can run Python code that
+    // reaches the connection, so unlink them before releasing them.
+    Py_CLEAR(cnxn->attrs_before);
+    Py_CLEAR(cnxn->map_sqltype_to_converter);
 
     return 0;
 }
