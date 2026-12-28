@@ -1316,8 +1316,7 @@ static PyObject* Cursor_setinputsizes(PyObject* self, PyObject* sizes)
     Cursor *cur = (Cursor*)self;
     if (Py_None == sizes)
     {
-        Py_XDECREF(cur->inputsizes);
-        cur->inputsizes = 0;
+        Py_CLEAR(cur->inputsizes);
     }
     else
     {
@@ -1327,9 +1326,12 @@ static PyObject* Cursor_setinputsizes(PyObject* self, PyObject* sizes)
             return 0;
         }
 
-        Py_XDECREF(cur->inputsizes);
+        // Store the new sizes before releasing the old ones: releasing them can run Python
+        // code that executes on this cursor, which reads the sizes.
+        PyObject* old = cur->inputsizes;
         Py_INCREF(sizes);
         cur->inputsizes = sizes;
+        Py_XDECREF(old);
     }
 
     Py_RETURN_NONE;

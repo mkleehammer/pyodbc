@@ -255,9 +255,12 @@ static int Row_ass_item(PyObject* o, Py_ssize_t i, PyObject* v)
         return -1;
     }
 
-    Py_XDECREF(self->apValues[i]);
+    // Store the new value before releasing the old one.  Releasing it can run Python code
+    // (a __del__ on the value or on something it holds) that reads the row.
+    PyObject* old = self->apValues[i];
     Py_INCREF(v);
     self->apValues[i] = v;
+    Py_XDECREF(old);
 
     return 0;
 }
