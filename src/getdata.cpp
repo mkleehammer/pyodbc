@@ -940,6 +940,23 @@ PyObject *GetData_SqlVariant(Cursor *cur, Py_ssize_t iCol) {
         return RaiseErrorV("HY106", ProgrammingError,
             "The driver reported sql_variant as the underlying type of a sql_variant value.  column-index=%zd", iCol);
 
+    // The Microsoft driver reports the integer types as C types, which GetData does not know.
+    switch (variantType)
+    {
+    case SQL_C_UTINYINT:
+        variantType = SQL_TINYINT;
+        break;
+    case SQL_C_SSHORT:
+        variantType = SQL_SMALLINT;
+        break;
+    case SQL_C_SLONG:
+        variantType = SQL_INTEGER;
+        break;
+    case SQL_C_SBIGINT:
+        variantType = SQL_BIGINT;
+        break;
+    }
+
     // Replace the original SQL_VARIANT data type with the underlying data type then call GetData() again
     cur->colinfos[iCol].sql_type = static_cast<SQLSMALLINT>(variantType);
     decodeResult = GetData(cur, iCol);

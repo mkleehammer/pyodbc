@@ -2131,6 +2131,25 @@ def test_sql_variant_null(cursor: pyodbc.Cursor):
                                         'a string', None]
 
 
+@pytest.mark.skipif(SQLSERVER_YEAR < 2000, reason='sql_variant not supported until 2000')
+def test_sql_variant_integers(cursor: pyodbc.Cursor):
+    "An integer in a sql_variant reads as an int, whatever the other rows hold"
+    values = [
+        ("cast(255 as tinyint)", 255),
+        ("cast(-32768 as smallint)", -2**15),
+        ("cast(-2147483648 as int)", -2**31),
+        ("null", None),
+        ("cast(-9223372036854775808 as bigint)", -2**63),
+        ("'a string'", 'a string'),
+        ("cast(9223372036854775807 as bigint)", 2**63 - 1),
+    ]
+    cursor.execute("create table t1 (id int, a sql_variant)")
+    for i, (sql, _) in enumerate(values):
+        cursor.execute(f"insert into t1 values ({i}, {sql})")
+    rows = cursor.execute("select a from t1 order by id").fetchall()
+    assert [row[0] for row in rows] == [value for _, value in values]
+
+
 def test_rows_as_dicts(cursor: pyodbc.Cursor):
     """Test enhancement for ticket #171"""
 
