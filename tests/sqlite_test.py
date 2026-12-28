@@ -1051,6 +1051,21 @@ def test_set_decimal_separator_regex_characters(sep):
     assert pyodbc.getDecimalSeparator() == saved
 
 
+def test_set_decimal_separator_str_subclass():
+    # re.escape escapes a str by calling its own translate(), so a subclass could hand back
+    # something that is not a str, which was then read as one.
+    class Separator(str):
+        def translate(self, *args):
+            return 1 << 300
+
+    saved = pyodbc.getDecimalSeparator()
+    try:
+        pyodbc.setDecimalSeparator(Separator(","))
+        assert pyodbc.getDecimalSeparator() == ","
+    finally:
+        pyodbc.setDecimalSeparator(saved)
+
+
 def test_deleted_module_settings(connection_string: str):
     "Deleting pyodbc.pooling, odbcversion, or lowercase uses the defaults instead of crashing"
     # The environment is allocated by the first connect, so this needs a new interpreter.

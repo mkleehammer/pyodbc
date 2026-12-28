@@ -84,13 +84,22 @@ bool SetDecimalPoint(PyObject* pNew)
     // Everything is built before any global is replaced, so a failure leaves the previous
     // separator in effect.
 
-    bool isPoint = PyObject_RichCompareBool(pNew, pDecimalPoint, Py_EQ) == 1;
+    // setDecimalSeparator accepts a str subclass, and re.escape escapes a str by calling its
+    // own translate(), so an overridden one decides what the escaped value is.  The format
+    // below reads that value as a str without checking, and the comparison trusts __eq__ for
+    // the same reason, so work from a plain str copy of the separator.  PyUnicode_FromObject
+    // returns the object itself when it already is one, so an exact str costs nothing.
+    Object sep(PyUnicode_FromObject(pNew));
+    if (!sep)
+        return false;
+
+    bool isPoint = PyObject_RichCompareBool(sep.Get(), pDecimalPoint, Py_EQ) == 1;
     if (PyErr_Occurred())
         return false;
 
     // The separator is escaped for use in a regular expression, both to replace it and inside
     // the character class of characters to keep ("]" or "-" would otherwise change the class).
-    Object escaped(PyObject_CallFunctionObjArgs(re_escape, pNew, 0));
+    Object escaped(PyObject_CallFunctionObjArgs(re_escape, sep.Get(), 0));
     if (!escaped)
         return false;
 
@@ -102,9 +111,8 @@ bool SetDecimalPoint(PyObject* pNew)
     if (!r)
         return false;
 
-    Py_INCREF(pNew);
     Py_XDECREF(pLocaleDecimal);
-    pLocaleDecimal = pNew;
+    pLocaleDecimal = sep.Detach();
 
     // pLocaleDecimalEscaped is zero when the separator is ".", meaning no replacement is
     // needed in DecimalFromUnicode.
