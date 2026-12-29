@@ -115,6 +115,46 @@ def test_fast_executemany_negative_scale(cursor: pyodbc.Cursor):
         cursor.executemany("insert into t1 values (?)", [(123,)])
 
 
+def test_reentrant_execute_during_bind(cursor: pyodbc.Cursor):
+    "A parameter that reenters the cursor during binding is refused, not run on freed memory"
+    import decimal
+
+    cursor.execute("create table t1(n int)")
+
+    class Reentrant(decimal.Decimal):
+        # as_tuple runs while pyodbc is converting this parameter, with the cursor's parameter
+        # buffers half-built.  Starting another call on the same cursor used to free them under
+        # the outer call, which then read and freed them again.
+        def as_tuple(self):
+            cursor.execute("select 1")
+            return super().as_tuple()
+
+    with pytest.raises(pyodbc.ProgrammingError, match="already executing"):
+        cursor.execute("insert into t1 values (?)", Reentrant(1))
+
+    # The cursor is still usable once the outer call returns.
+    cursor.execute("select count(*) from t1")
+    assert cursor.fetchone()[0] == 0
+
+
+def test_reentrant_close_during_bind(cursor: pyodbc.Cursor):
+    "Closing the cursor while it binds a parameter is refused, not run on freed memory"
+    import decimal
+
+    cursor.execute("create table t1(n int)")
+
+    class ClosesCursor(decimal.Decimal):
+        def as_tuple(self):
+            cursor.close()
+            return super().as_tuple()
+
+    with pytest.raises(pyodbc.ProgrammingError, match="already executing"):
+        cursor.execute("insert into t1 values (?)", ClosesCursor(1))
+
+    cursor.execute("select count(*) from t1")
+    assert cursor.fetchone()[0] == 0
+
+
 def test_drivers():
     p = pyodbc.drivers()
     assert isinstance(p, list)

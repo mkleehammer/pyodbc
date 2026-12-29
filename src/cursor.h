@@ -147,6 +147,11 @@ struct Cursor
     // Whether to use fast executemany with parameter arrays and other optimisations
     char fastexecmany;
 
+    // True while a call is binding or executing parameters on this cursor.  Converting a
+    // parameter runs Python code that can call back into the same cursor; such a call would free
+    // the buffers the outer call is still using, so it is refused while this is set.
+    bool executing;
+
     // The list of information for setinputsizes().
     PyObject *inputsizes;
 
@@ -186,6 +191,20 @@ struct Cursor
 };
 
 void GetDiagRecs(Cursor* cur);
+
+// Returns true, with an exception set, when a call on this cursor is already binding or executing
+// parameters.  Converting a parameter runs Python code that can call back into the same cursor;
+// such a call would free the buffers the outer call is still using.
+bool CursorIsExecuting(Cursor* cur);
+
+// Sets Cursor::executing for as long as it is in scope, clearing it on every exit path so a later
+// call is not wrongly refused after an error.
+struct ExecutingGuard
+{
+    Cursor* cur;
+    ExecutingGuard(Cursor* c) : cur(c) { c->executing = true; }
+    ~ExecutingGuard() { cur->executing = false; }
+};
 
 void Cursor_init();
 
