@@ -210,6 +210,16 @@ static bool ReadVarColumn(Cursor* cur, Py_ssize_t iCol, SQLSMALLINT ctype, bool&
                 cbRemaining = 0;
             }
 
+            if (cbRead <= 0 && cbRemaining <= 0)
+            {
+                // The driver says there is more data but gave us none and no amount to
+                // grow the buffer by, so looping would call SQLGetData forever.
+                RaiseErrorV(0, ProgrammingError,
+                    "SQLGetData reported more data but returned none.  column-index=%zd", iCol);
+                PyMem_Free(pb);
+                return false;
+            }
+
             cbUsed += cbRead;
 
             TRACE("Memory Need: cbRemaining=%ld cbRead=%ld\n", (long)cbRemaining, (long)cbRead);
@@ -935,8 +945,10 @@ PyObject *GetData_SqlVariant(Cursor *cur, Py_ssize_t iCol) {
     if (!SQL_SUCCEEDED(retcode))
         return RaiseErrorFromHandle(cur->cnxn, "SQLColAttribute", cur->cnxn->hdbc, cur->hstmt);
 
-    // A driver reporting a variant inside a variant would recurse without limit.
-    if (variantType == SQL_SS_VARIANT)
+    // A driver reporting a variant inside a variant would recurse without limit.  The type
+    // is stored in a SQLSMALLINT below, so a value that only becomes SQL_SS_VARIANT after
+    // truncation (SQL_SS_VARIANT + 65536) must be rejected here too.
+    if (variantType != (SQLSMALLINT)variantType || variantType == SQL_SS_VARIANT)
         return RaiseErrorV("HY106", ProgrammingError,
             "The driver reported sql_variant as the underlying type of a sql_variant value.  column-index=%zd", iCol);
 
