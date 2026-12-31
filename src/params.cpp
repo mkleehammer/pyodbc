@@ -438,7 +438,10 @@ static int PyToCType(Cursor *cur, unsigned char **outbuf, PyObject *cell, ParamI
     {
         if (pi->ValueType == SQL_C_SBIGINT)
         {
-            WRITEOUT(long long, outbuf, PyLong_AsLongLong(cell), ind);
+            long long value = PyLong_AsLongLong(cell);
+            if (value == -1 && PyErr_Occurred())
+                return false;
+            WRITEOUT(long long, outbuf, value, ind);
         }
         else if (pi->ValueType == SQL_C_NUMERIC)
         {
@@ -1279,6 +1282,8 @@ static bool GetTableInfo(Cursor *cur, Py_ssize_t index, PyObject* param, ParamIn
     // This is used for SQL Server's "table valued parameters" or TVPs.
     int nskip = 0;
     Py_ssize_t nrows = PySequence_Size(param);
+    if (nrows < 0)
+        return false;
     if (nrows > 0)
     {
         PyObject *cell0 = PySequence_GetItem(param, 0);
@@ -1292,8 +1297,13 @@ static bool GetTableInfo(Cursor *cur, Py_ssize_t index, PyObject* param, ParamIn
             if (nrows > 1)
             {
                 PyObject *cell1 = PySequence_GetItem(param, 1);
+                if (cell1 == NULL)
+                {
+                    Py_DECREF(cell0);
+                    return false;
+                }
                 nskip += (PyBytes_Check(cell1) || PyUnicode_Check(cell1));
-                Py_XDECREF(cell1);
+                Py_DECREF(cell1);
             }
         }
         Py_XDECREF(cell0);
@@ -2012,6 +2022,14 @@ bool PrepareAndBind(Cursor* cur, PyObject* pSql, PyObject* original_params, bool
     for (Py_ssize_t i = 0; i < cParams; i++)
     {
         Object param(PySequence_GetItem(original_params, i + params_offset));
+        if (!param)
+        {
+            // Converting an earlier parameter can run Python code (a Decimal subclass's
+            // as_tuple, a codec) that shrinks the caller's list, so this can fail.
+            FreeInfos(cur->paramInfos, cParams);
+            cur->paramInfos = 0;
+            return false;
+        }
         if (!GetParameterInfo(cur, i, param, cur->paramInfos[i], false))
         {
             FreeInfos(cur->paramInfos, cParams);
@@ -2095,7 +2113,12 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
         info.guessedScale = -1;
     }
 
-    PyObject *rowseq = PySequence_Fast(paramArrayObj, "Parameter array must be a sequence.");
+    // Converting a value can run Python code (a Decimal subclass's as_tuple, a codec) that
+    // mutates the caller's list, so snapshot anything mutable: PySequence_Fast on a list
+    // returns the list itself and the row pointers below would dangle.
+    PyObject *rowseq = PyTuple_Check(paramArrayObj)
+        ? PySequence_Fast(paramArrayObj, "Parameter array must be a sequence.")
+        : PySequence_List(paramArrayObj);
     if (!rowseq)
     {
     ErrorRet1:
@@ -2120,7 +2143,8 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
             Py_XDECREF(rowseq);
             goto ErrorRet1;
         }
-        PyObject *colseq = PySequence_Fast(currow, "Row must be a sequence.");
+        PyObject *colseq = PyTuple_Check(currow) ? PySequence_Fast(currow, "Row must be a sequence.")
+                                                 : PySequence_List(currow);
         if (!colseq)
         {
             goto ErrorRet2;
@@ -2234,7 +2258,8 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
                 break;
             }
             currow = *rowptr++;
-            colseq = PySequence_Fast(currow, "Row must be a sequence.");
+            colseq = PyTuple_Check(currow) ? PySequence_Fast(currow, "Row must be a sequence.")
+                                           : PySequence_List(currow);
             if (!colseq)
             {
             ErrorRet5:
