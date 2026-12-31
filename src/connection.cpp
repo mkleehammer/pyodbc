@@ -128,11 +128,17 @@ static bool ApplyPreconnAttrs(HDBC hdbc, SQLINTEGER ikey, PyObject *value, char 
     {
         if (_PyLong_Sign(value) >= 0)
         {
-            ivalue = (SQLPOINTER)PyLong_AsUnsignedLong(value);
+            unsigned long v = PyLong_AsUnsignedLong(value);
+            if (v == (unsigned long)-1 && PyErr_Occurred())
+                return false;
+            ivalue = (SQLPOINTER)v;
             vallen = SQL_IS_UINTEGER;
         } else
         {
-            ivalue = (SQLPOINTER)PyLong_AsLong(value);
+            long v = PyLong_AsLong(value);
+            if (v == -1 && PyErr_Occurred())
+                return false;
+            ivalue = (SQLPOINTER)v;
             vallen = SQL_IS_INTEGER;
         }
     }
@@ -1137,6 +1143,11 @@ static int Connection_setreadvarinitsize(PyObject* self, PyObject* value, void* 
     Connection* cnxn = Connection_Validate(self);
     if (!cnxn)
         return -1;
+    if (value == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Cannot delete the readvar_initsize attribute.");
+        return -1;
+    }
     Py_ssize_t v = PyLong_AsSsize_t(value);
     if (v == -1 && PyErr_Occurred())
         return -1;
@@ -1306,6 +1317,11 @@ static PyObject* Connection_getcompat_diagrec_byte_length(PyObject* self, void* 
 
 static int Connection_setcompat_diagrec_byte_length(PyObject* self, PyObject* value, void* closure)
 {
+    if (value == 0)
+    {
+        PyErr_SetString(PyExc_TypeError, "Cannot delete the compat_diagrec_byte_length attribute.");
+        return -1;
+    }
     if (!PyBool_Check(value))
     {
         PyErr_SetString(PyExc_TypeError, "compat_diagrec_byte_length must be a bool");

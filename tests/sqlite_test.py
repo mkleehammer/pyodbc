@@ -154,6 +154,21 @@ def test_attrs_before_key_out_of_range(connection_string: str, key):
         pyodbc.connect(connection_string, attrs_before={key: 1})
 
 
+@pytest.mark.parametrize('value', [2**64, -(2**63) - 1, [2**64]])
+def test_attrs_before_value_out_of_range(connection_string: str, value):
+    "attrs_before values that don't fit a C long raise instead of being passed as -1"
+    with pytest.raises(OverflowError):
+        pyodbc.connect(connection_string,
+                       attrs_before={pyodbc.SQL_ATTR_LOGIN_TIMEOUT: value})
+
+
+@pytest.mark.parametrize('attr', ['readvar_initsize', 'compat_diagrec_byte_length'])
+def test_delete_connection_attr(cnxn: pyodbc.Connection, attr):
+    "Deleting a connection attribute raises instead of crashing"
+    with pytest.raises(TypeError, match="Cannot delete"):
+        delattr(cnxn, attr)
+
+
 def test_set_attr_errors(cnxn: pyodbc.Connection):
     "set_attr raises for values it can't pass and for a closed connection"
     with pytest.raises(UnicodeEncodeError):
