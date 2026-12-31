@@ -1234,6 +1234,8 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
     {
         Py_ssize_t c = PySequence_Size(param_seq);
 
+        if (c < 0)
+            return 0;
         if (c == 0)
         {
             PyErr_SetString(ProgrammingError, "The second parameter to executemany must not be empty.");
@@ -1249,7 +1251,13 @@ static PyObject* Cursor_executemany(PyObject* self, PyObject* args)
         {
             for (Py_ssize_t i = 0; i < c; i++)
             {
+                // Executing a row can run Python code that shrinks the caller's list.
                 PyObject* params = PySequence_GetItem(param_seq, i);
+                if (!params)
+                {
+                    cursor->rowcount = -1;
+                    return 0;
+                }
                 PyObject* result = execute(cursor, pSql, params, false);
                 bool success = result != 0;
                 Py_XDECREF(result);

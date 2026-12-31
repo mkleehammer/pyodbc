@@ -115,6 +115,92 @@ def test_fast_executemany_negative_scale(cursor: pyodbc.Cursor):
         cursor.executemany("insert into t1 values (?)", [(123,)])
 
 
+def test_fast_executemany_int64_overflow(cursor: pyodbc.Cursor):
+    "An int too large for a BIGINT raises before later values are converted"
+    from decimal import Decimal
+
+    converted = []
+
+    class D(Decimal):
+        def as_tuple(self):
+            converted.append(True)
+            return super().as_tuple()
+
+    cursor.execute("create table t1(n bigint, d numeric(10, 2))")
+    cursor.fast_executemany = True
+    with pytest.raises(OverflowError):
+        cursor.executemany("insert into t1 values (?, ?)", [(2**63, D("1.5"))])
+    assert converted == []
+
+
+def test_tvp_name_sequence_error(cursor: pyodbc.Cursor):
+    "An error reading the second item of a table-valued parameter propagates"
+    class BadTVP:
+        def __len__(self):
+            return 2
+
+        def __getitem__(self, i):
+            if i == 0:
+                return "MyType"
+            raise ValueError("no second item")
+
+    with pytest.raises(ValueError, match="no second item"):
+        cursor.execute("select ?", [BadTVP()])
+
+
+def test_params_list_shrinks_during_conversion(cursor: pyodbc.Cursor):
+    "Converting a parameter may shrink the caller's list; that must not crash"
+    from decimal import Decimal
+
+    cursor.execute("create table t1(d numeric(10, 2), n int)")
+    params = [None, 2]
+
+    class D(Decimal):
+        def as_tuple(self):
+            params.clear()
+            return super().as_tuple()
+
+    params[0] = D("1.5")
+    with pytest.raises(IndexError):
+        cursor.execute("insert into t1 values (?, ?)", params)
+
+
+def test_executemany_list_shrinks_during_conversion(cursor: pyodbc.Cursor):
+    "Executing a row may shrink the caller's list; that must not crash"
+    from decimal import Decimal
+
+    cursor.execute("create table t1(d numeric(10, 2))")
+    rows = [None, (2,)]
+
+    class D(Decimal):
+        def as_tuple(self):
+            rows.clear()
+            return super().as_tuple()
+
+    rows[0] = (D("1.5"),)
+    with pytest.raises(IndexError):
+        cursor.executemany("insert into t1 values (?)", rows)
+
+
+def test_fast_executemany_list_shrinks_during_conversion(cursor: pyodbc.Cursor):
+    "Converting a row may shrink the caller's list; that must not crash"
+    from decimal import Decimal
+
+    cursor.execute("create table t1(d numeric(10, 2))")
+    cursor.fast_executemany = True
+    rows = [None, (2,), (3,)]
+
+    class D(Decimal):
+        def as_tuple(self):
+            rows.clear()
+            return super().as_tuple()
+
+    rows[0] = (D("1.5"),)
+    # The rows were snapshotted before conversion, so all three are inserted.
+    cursor.executemany("insert into t1 values (?)", rows)
+    assert cursor.execute("select count(*) from t1").fetchval() == 3
+
+
 def test_drivers():
     p = pyodbc.drivers()
     assert isinstance(p, list)
