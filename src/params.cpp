@@ -2045,6 +2045,11 @@ bool ExecuteMulti(Cursor* cur, PyObject* pSql, PyObject* paramArrayObj)
     bool ret = true;
     char *szLastFunction = 0;
     SQLRETURN rc = SQL_SUCCESS;
+
+    if (CursorIsExecuting(cur))
+        return false;
+    ExecutingGuard guard(cur);
+
     if (!Prepare(cur, pSql))
         return false;
 

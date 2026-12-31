@@ -493,6 +493,9 @@ static PyObject* Cursor_close(PyObject* self, PyObject* args)
     if (!cursor)
         return 0;
 
+    if (CursorIsExecuting(cursor))
+        return 0;
+
     closeimpl(cursor);
 
     if (PyErr_Occurred())
@@ -809,6 +812,16 @@ static PyObject* CancelDataAtExec(Cursor* cur, PyObject* result)
     return result;
 }
 
+bool CursorIsExecuting(Cursor* cur)
+{
+    if (!cur->executing)
+        return false;
+    RaiseErrorV(0, ProgrammingError,
+                "The cursor is already executing and cannot be reused until that call returns.");
+    return true;
+}
+
+
 static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool skip_first)
 {
     // Internal function to execute SQL, called by .execute and .executemany.
@@ -825,6 +838,10 @@ static PyObject* execute(Cursor* cur, PyObject* pSql, PyObject* params, bool ski
     //   entire tuple passed to Cursor.execute.)  Otherwise all of the params are used.  (This case occurs when called
     //   from Cursor.executemany, in which case the sequences do not contain the SQL statement.)  Ignored if params is
     //   zero.
+
+    if (CursorIsExecuting(cur))
+        return 0;
+    ExecutingGuard guard(cur);
 
     if (params)
     {
@@ -3032,6 +3049,7 @@ Cursor_New(Connection* cnxn)
         cur->map_name_to_index = 0;
         cur->fastexecmany      = 0;
         cur->rows_as_dicts     = 0;
+        cur->executing         = false;
         cur->messages          = Py_None;
 
         Py_INCREF(cnxn);
