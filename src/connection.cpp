@@ -879,7 +879,8 @@ static PyObject* Connection_getinfo(PyObject* self, PyObject* args)
 
     case GI_STRING:
         // On truncation cch is the full length, not what fit in the buffer.
-        result = PyUnicode_FromStringAndSize(szBuffer, min((Py_ssize_t)cch, (Py_ssize_t)sizeof(szBuffer) - 1));
+        result = PyUnicode_FromStringAndSize(szBuffer,
+            max((Py_ssize_t)0, min((Py_ssize_t)cch, (Py_ssize_t)sizeof(szBuffer) - 1)));
         break;
 
     case GI_UINTEGER:
@@ -1070,7 +1071,8 @@ static PyObject* Connection_getsearchescape(PyObject* self, void* closure)
         if (!SQL_SUCCEEDED(ret))
             return RaiseErrorFromHandle(cnxn, "SQLGetInfo", cnxn->hdbc, SQL_NULL_HANDLE);
 
-        cnxn->searchescape = PyUnicode_FromStringAndSize(sz, min((Py_ssize_t)cch, (Py_ssize_t)sizeof(sz) - 1));
+        cnxn->searchescape = PyUnicode_FromStringAndSize(sz,
+            max((Py_ssize_t)0, min((Py_ssize_t)cch, (Py_ssize_t)sizeof(sz) - 1)));
         if (!cnxn->searchescape)
             return 0;
     }
